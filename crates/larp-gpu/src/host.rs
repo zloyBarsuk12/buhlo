@@ -2763,13 +2763,6 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         if let Some(max) = wave {
             tracing::info!(min = o1.WaveLaneCountMin, max, "host device: wave lanes");
         }
-        if policy.family == crate::vendor::GpuFamily::NvidiaBlackwell {
-            tracing::info!(
-                vram_mib = desc.DedicatedVideoMemory >> 20,
-                shadow_od = policy.shadow_od,
-                "host device: NVIDIA Blackwell (RTX 50-series) ReBAR & GDDR7 profile active"
-            );
-        }
         if policy.vendor == crate::vendor::Vendor::Nvidia {
             if usage.needs_streamline(crate::xefg::on()) {
                 crate::streamline::init(&device);
@@ -12885,7 +12878,6 @@ impl Host {
         let mut submitted = submitted.unwrap_or_else(|| self.submitted.lock().unwrap_or_else(|e| e.into_inner()));
         let locked = std::time::Instant::now();
         crate::cardmem::placeline::mover();
-        crate::shadow::promote_uav_shadows();
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
         submitting(1, runs.len());
@@ -15456,7 +15448,7 @@ impl HostList {
     ///
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        let (buffer, data) = host.dynamic_upload_buffer(Pool::Upload, size)?;
+        let (buffer, data) = host.upload_buffer(Pool::Upload, size)?;
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
         Some((buffer, data))
@@ -18787,7 +18779,7 @@ impl Host {
             parse_gpu_upload_override(std::env::var("LARP_GPU_UPLOAD").ok().as_deref())
         });
         let figures = crate::cardmem::figures();
-        let is_blackwell = crate::vendor::policy().family == crate::vendor::GpuFamily::NvidiaBlackwell;
+        let is_blackwell = crate::vendor::policy().gpu_upload_relaxed_headroom;
         gpu_upload_policy(
             self.card_mapped_supported(),
             ovr,

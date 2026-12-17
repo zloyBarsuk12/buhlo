@@ -158,7 +158,8 @@ pub fn ultrawide_target() -> Option<UltrawideTarget> {
 /// `game_dir` is the title's folder (its version check).
 pub fn start_ultrawide(game_dir: Option<&Path>) {
     let toggled = std::env::var("LARP_ULTRAWIDE").is_ok_and(|v| v.trim() == "1");
-    let custom = unlisted_resolution();
+    let unlisted = unlisted_resolution();
+    let custom = (!toggled).then_some(unlisted).flatten();
     if !toggled && custom.is_none() {
         return;
     }
@@ -166,7 +167,14 @@ pub fn start_ultrawide(game_dir: Option<&Path>) {
         return;
     };
     larp_gpu::register_widened_shader_lookup(larp_ultrawide::original_for_widened);
-    let started = larp_ultrawide::prepare_at(dir, game_dir.map(Path::to_path_buf), custom);
+    let mut started = larp_ultrawide::prepare_at(dir.clone(), game_dir.map(Path::to_path_buf), custom);
+    if toggled && started.res.is_none() && unlisted.is_some() {
+        started = larp_ultrawide::prepare_at(dir, game_dir.map(Path::to_path_buf), unlisted);
+    } else if toggled && started.patching && started.res.is_some() {
+        // SAFETY: runs on `larp-main` before any worker or title thread is spawned,
+        // so a launcher preset like 3440x1440 does not override uw-options.ini's 32:9 auto_res.
+        unsafe { std::env::remove_var("LARP_RESOLUTION") };
+    }
     if started.patching
         && let Some(output) = started.res
     {

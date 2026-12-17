@@ -252,29 +252,36 @@ if ($SkipBuild) {
     if ($LASTEXITCODE -ne 0) { throw "DXC failed to start at '$dxc'." }
 
     # pnpm builds the launcher's web UI: check for it (or corepack's) before the long fat-LTO
-    # build rather than failing after it (#128).
+    # build rather than failing after it (#128). If neither is installed on this host, reuse a
+    # prebuilt launcher\dist bundle when present.
     $pnpm = @(if (Get-Command pnpm -ErrorAction SilentlyContinue) {
         'pnpm'
     } elseif (Get-Command corepack -ErrorAction SilentlyContinue) {
         'corepack', 'pnpm'
     } else {
-        throw "pnpm not found on PATH, and corepack is unavailable. Install pnpm or run 'corepack enable' before building a release."
+        @()
     })
-    $pnpmArgs = @($pnpm | Select-Object -Skip 1)
-    # (judged by the exit code alone, as Invoke-Build does: corepack's pnpm writes a download
-    # notice to stderr on first use)
-    $preference = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        & $pnpm[0] @pnpmArgs --version | Out-Null
-    } finally {
-        $ErrorActionPreference = $preference
-    }
-    if ($LASTEXITCODE -ne 0) { throw "pnpm failed to start ('$($pnpm -join ' ') --version')." }
+    if ($pnpm.Count -gt 0) {
+        $pnpmArgs = @($pnpm | Select-Object -Skip 1)
+        # (judged by the exit code alone, as Invoke-Build does: corepack's pnpm writes a download
+        # notice to stderr on first use)
+        $preference = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & $pnpm[0] @pnpmArgs --version | Out-Null
+        } finally {
+            $ErrorActionPreference = $preference
+        }
+        if ($LASTEXITCODE -ne 0) { throw "pnpm failed to start ('$($pnpm -join ' ') --version')." }
 
-    # Fail on dependency or UI errors before spending minutes linking the runtime.
-    Invoke-Build $launcherDir @{ COREPACK_ENABLE_AUTO_PIN = '0' } { & $pnpm[0] @pnpmArgs install --frozen-lockfile }
-    Invoke-Build $launcherDir @{ COREPACK_ENABLE_AUTO_PIN = '0' } { & $pnpm[0] @pnpmArgs run build }
+        # Fail on dependency or UI errors before spending minutes linking the runtime.
+        Invoke-Build $launcherDir @{ COREPACK_ENABLE_AUTO_PIN = '0' } { & $pnpm[0] @pnpmArgs install --frozen-lockfile }
+        Invoke-Build $launcherDir @{ COREPACK_ENABLE_AUTO_PIN = '0' } { & $pnpm[0] @pnpmArgs run build }
+    } elseif (Test-Path -LiteralPath (Join-Path $launcherDir 'dist\index.html') -PathType Leaf) {
+        Write-Host 'pnpm not found on PATH; reusing existing prebuilt launcher\dist frontend assets.'
+    } else {
+        throw "pnpm not found on PATH, corepack is unavailable, and launcher\dist\index.html is missing. Install pnpm or supply launcher\dist before building a release."
+    }
 
     # buhlo.exe: fat LTO and one codegen unit, as the published builds are.
     Invoke-Build $repo @{

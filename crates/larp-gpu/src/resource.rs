@@ -2632,53 +2632,6 @@ pub(crate) fn release(this: This) -> u32 {
     resource_release(this)
 }
 
-/// Evicts and retires any placed textures created for `[start, end)` when no
-/// live target or addressed title object remains at their address.
-pub(crate) fn release_placed_range(start: u64, end: u64) {
-    if start >= end {
-        return;
-    }
-    let mut retired = Vec::new();
-    let mut invalidated = false;
-    {
-        let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-        let keys: Vec<(u64, [u32; 14])> = map
-            .range((start, [0; 14])..(end, [0; 14]))
-            .map(|(k, _)| *k)
-            .collect();
-        if !keys.is_empty() {
-            let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-            let addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
-            for key in keys {
-                if !targets.contains_key(&key.0) && !addressed.contains_key(&key.0)
-                    && let Some(r) = map.remove(&key)
-                {
-                    retired.push(r);
-                    invalidated = true;
-                }
-            }
-        }
-    }
-    #[cfg(feature = "diagnostics")]
-    if invalidated {
-        let mut raw = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
-        let raw_keys: Vec<(u64, [u32; 14])> = raw
-            .range((start, [0; 14])..(end, [0; 14]))
-            .copied()
-            .collect();
-        for k in raw_keys {
-            raw.remove(&k);
-        }
-    }
-    if invalidated {
-        texture_at_cache::invalidate();
-        crate::descriptor::stage::changed(start, end);
-    }
-    for r in retired {
-        crate::host::retire(Held(r as This));
-    }
-}
-
 // The creation methods' own arguments, passed on.
 #[allow(clippy::too_many_arguments)]
 fn hand_out_resource(
@@ -2768,14 +2721,12 @@ impl Drop for Resource {
                     texture_at_cache::invalidate();
                 }
             }
-            let mut freed_object_at = None;
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
                 if targets.get(&at) == Some(&self_ptr) {
                     targets.remove(&at);
                     object_changed(at);
-                    freed_object_at = Some(at);
                 }
             }
             // One the title created at an address ([`ADDRESSED`]; those
@@ -2790,14 +2741,10 @@ impl Drop for Resource {
                     if objects.is_empty() {
                         addressed.remove(&(at as u64));
                         object_changed(at as u64);
-                        freed_object_at = Some(at as u64);
                     }
                 }
             }
             crate::texevents::object_released(std::ptr::from_ref::<Resource>(self).cast());
-            if let Some(at) = freed_object_at {
-                release_placed_range(at, at.saturating_add(1));
-            }
         }
         let made = self.host.made.take();
         #[cfg(feature = "diagnostics")]

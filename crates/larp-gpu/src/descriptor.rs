@@ -360,7 +360,6 @@ pub(crate) fn mirror_now(handle: u64) {
 /// the next view made on any thread.
 pub fn view_slot_freeing(handle: u64) {
     crate::texevents::slot_freed(handle);
-    crate::rt::forget_handle(handle);
 }
 
 /// The title gave the view slot at `handle` back to its pool of single

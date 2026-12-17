@@ -58,6 +58,15 @@ fn fetch<T: DeserializeOwned>(source: Source, suffix: &str) -> Result<T> {
 }
 
 fn info(source: Source, release: GitHubRelease, requested: Option<&str>) -> Result<UpdateInfo> {
+    info_for_cpu(source, release, requested, crate::cpu::supports_znver4())
+}
+
+fn info_for_cpu(
+    source: Source,
+    release: GitHubRelease,
+    requested: Option<&str>,
+    prefer_znver4: bool,
+) -> Result<UpdateInfo> {
     let tag = release.tag_name.as_str();
     ensure!(
         !release.draft && !release.prerelease && stable(tag).is_some(),
@@ -91,7 +100,16 @@ fn info(source: Source, release: GitHubRelease, requested: Option<&str>) -> Resu
         );
         Ok(file)
     };
-    let zip = asset(ASSET_NAME)?;
+    let has_znver4 = release
+        .assets
+        .iter()
+        .any(|a| a.name.eq_ignore_ascii_case(ZNVER4_ASSET_NAME));
+    let chosen_name = if prefer_znver4 && has_znver4 {
+        ZNVER4_ASSET_NAME
+    } else {
+        ASSET_NAME
+    };
+    let zip = asset(chosen_name)?;
     let sums = asset(CHECKSUMS_NAME)?;
     ensure!(
         (1..=MAX_RELEASE_ZIP).contains(&zip.size) && (1..=65536).contains(&sums.size),
@@ -108,6 +126,7 @@ fn info(source: Source, release: GitHubRelease, requested: Option<&str>) -> Resu
             .unwrap_or_else(|| tag.to_owned()),
         release_url,
         notes: release.body.unwrap_or_default(),
+        asset_name: chosen_name.to_owned(),
         asset_url: Some(zip.browser_download_url.clone()),
         asset_size: Some(zip.size),
         checksums_url: Some(sums.browser_download_url.clone()),
@@ -251,6 +270,34 @@ mod tests {
                 })
                 .into(),
         }
+    }
+
+    #[test]
+    fn znver4_cpu_prefers_znver4_archive_and_falls_back_to_v3() {
+        let source = Source::GitHub;
+        let tag = "v0.8.1";
+        let fallback = info_for_cpu(source, fixture(source, tag), Some(tag), true).unwrap();
+        assert_eq!(fallback.asset_name, ASSET_NAME);
+
+        let mut dual = fixture(source, tag);
+        dual.assets.push(GitHubAsset {
+            name: ZNVER4_ASSET_NAME.into(),
+            size: 99,
+            browser_download_url: format!("{}/download/{tag}/{ZNVER4_ASSET_NAME}", source.page()),
+        });
+        let zn4 = info_for_cpu(source, dual, Some(tag), true).unwrap();
+        assert_eq!(zn4.asset_name, ZNVER4_ASSET_NAME);
+        assert_eq!(zn4.asset_size, Some(99));
+
+        let mut dual_v3 = fixture(source, tag);
+        dual_v3.assets.push(GitHubAsset {
+            name: ZNVER4_ASSET_NAME.into(),
+            size: 99,
+            browser_download_url: format!("{}/download/{tag}/{ZNVER4_ASSET_NAME}", source.page()),
+        });
+        let v3 = info_for_cpu(source, dual_v3, Some(tag), false).unwrap();
+        assert_eq!(v3.asset_name, ASSET_NAME);
+        assert_eq!(v3.asset_size, Some(42));
     }
 
     #[test]

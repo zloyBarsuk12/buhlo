@@ -1664,12 +1664,12 @@ pub(crate) fn size_copied(l: &HostList, to: usize, from: usize, len: u64) -> boo
     if len != 8 {
         return false;
     }
-    if off() && OFF_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(from as u64)) {
+    if off() && OFF_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).contains(&(from as u64)) {
         l.defer_write(to as *mut u8, crate::queue::Written::Value(OFF_SIZE), 8);
         C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         return true;
     }
-    let Some((post, at)) = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(from as u64)) else {
+    let Some((post, at)) = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).get(&(from as u64)).cloned() else {
         return false;
     };
     l.defer_write(to as *mut u8, crate::queue::Written::Mapped(at), 8);

@@ -90,6 +90,19 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
     let core = core_name.unwrap_or("larp.exe");
     entries.sort_by_key(|(rel, _)| rel != Path::new(core));
 
+    if let Some(reason) = crate::cpu::incompatibility_bytes(&entries[0].1) {
+        bail!(reason);
+    }
+    if let (Ok(core_stamp), Some(Ok(launcher_stamp))) = (
+        history::build_stamp(&entries[0].1),
+        launcher_bytes.as_deref().map(history::build_stamp),
+    ) {
+        ensure!(
+            core_stamp == launcher_stamp,
+            "Launcher and runner builds do not match"
+        );
+    }
+
     if let Some(tag) = rollback {
         ensure!(
             core_name.is_some() && !paths.contains("larp.exe"),
@@ -298,6 +311,7 @@ impl<'a> Journal<'a> {
         // process cleans up this one backup after the old launcher exits.
         let backup = if running {
             let path = append_suffix(dest, ".old");
+            super::cleanup_backup(&path);
             ensure!(
                 metadata(&path)?.is_none(),
                 "A launcher backup already exists at {}. Close all BUHLO windows, wait for the old launcher to exit, then reopen BUHLO and retry.",

@@ -182,47 +182,6 @@ pub(crate) struct Shadow {
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
     pub(crate) place: crate::cardmem::placeline::Mark,
-    uav_promo: UavPromo,
-}
-
-const UAV_PROMOTE_THRESHOLD: u8 = 2;
-const UAV_PROMOTE_PER_PASS_BYTES: u64 = 64 << 20;
-static UAV_PROMOTE_PENDING: AtomicBool = AtomicBool::new(false);
-static UAV_PROMOTIONS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
-
-struct UavPromo {
-    last_sub: AtomicU64,
-    streak: AtomicU8,
-    queued: AtomicBool,
-}
-
-impl UavPromo {
-    const fn new() -> Self {
-        Self {
-            last_sub: AtomicU64::new(u64::MAX),
-            streak: AtomicU8::new(0),
-            queued: AtomicBool::new(false),
-        }
-    }
-
-    #[inline]
-    fn note_cpu_dirty(&self) {
-        self.streak.store(0, Ordering::Relaxed);
-    }
-
-    #[inline]
-    fn note_uav_write(&self, sub: u64) -> bool {
-        if self.queued.load(Ordering::Relaxed) {
-            return false;
-        }
-        let prev = self.last_sub.swap(sub, Ordering::Relaxed);
-        if prev == sub {
-            return false;
-        }
-        let next = self.streak.load(Ordering::Relaxed).saturating_add(1);
-        self.streak.store(next, Ordering::Relaxed);
-        next >= UAV_PROMOTE_THRESHOLD && !self.queued.swap(true, Ordering::AcqRel)
-    }
 }
 
 /// The host heap a copy's buffer is placed over, whole, and the buffers
@@ -266,8 +225,6 @@ struct Card {
     has_sent: AtomicBool,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
-    /// Optional slab charge when `Shadow::buffer` was placed via `ownedslab`.
-    _slab: Option<crate::ownedslab::Placed>,
 }
 
 impl Drop for Card {
@@ -2790,7 +2747,6 @@ impl Shadow {
             held: Default::default(),
             slab: None,
             place: crate::cardmem::placeline::Mark::new(),
-            uav_promo: UavPromo::new(),
         }
     }
 
@@ -3207,18 +3163,6 @@ impl Shadow {
             pending.push(range);
             self.has_pending.store(true, Ordering::Release);
             return;
-        }
-        if !self.window
-            && !self.mapped
-            && self.len > 0
-            && self.len.next_multiple_of(1 << 16) < (1 << 30)
-            && self.uav_promo.note_uav_write(PREPARED.load(Ordering::Relaxed))
-        {
-            UAV_PROMOTIONS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((self.start, self.id));
-            UAV_PROMOTE_PENDING.store(true, Ordering::Release);
         }
         // The parts no declared range holds yet: their bytes are taken now,
         // just after the range's refresh (a part declared earlier has not
@@ -3894,9 +3838,6 @@ impl Shadow {
         for (a, b) in runs {
             bytes += self.copy(a, b);
         }
-        if bytes > 0 {
-            self.uav_promo.note_cpu_dirty();
-        }
         bytes
     }
 
@@ -4045,9 +3986,6 @@ impl Shadow {
         #[cfg(feature = "diagnostics")]
         crate::regions::why(from, to, crate::regions::Why::Unwatched);
         self.copy(from, to);
-        if to > from {
-            self.uav_promo.note_cpu_dirty();
-        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
         to - from
@@ -4097,9 +4035,6 @@ impl Shadow {
         let mut bytes = 0;
         for (a, b) in plan.runs {
             bytes += self.copy(a, b);
-        }
-        if bytes > 0 {
-            self.uav_promo.note_cpu_dirty();
         }
         if marks.is_some() {
             COLD_SKIP[0].fetch_add(plan.walked as u64, Ordering::Relaxed);
@@ -4193,9 +4128,6 @@ impl Shadow {
             }
         }
         let free_bytes: usize = free.iter().map(|r| r.1 - r.0).sum();
-        if copied > 0 {
-            self.uav_promo.note_cpu_dirty();
-        }
         (count, copied, asked - free_bytes)
     }
 
@@ -6087,7 +6019,6 @@ fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
                 sent: Mutex::default(),
                 has_sent: AtomicBool::new(false),
                 size,
-                _slab: None,
             };
             (on_card, Some(card))
         }
@@ -6588,183 +6519,6 @@ pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
     old.place.promoted();
     crate::host::retire(old);
     true
-}
-
-fn card_for_uav_promotion(size: u64) -> Option<(ID3D12Resource, Option<crate::ownedslab::Placed>)> {
-    if size == 0 || size >= (1 << 30) {
-        return None;
-    }
-    let host = host()?;
-    if !host.card_ready() || !crate::cardmem::may_place(size) {
-        return None;
-    }
-    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > CARD_MOST {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
-        return None;
-    }
-    let made = if size <= (1 << 20) {
-        crate::ownedslab::shadow_buffer(size, false)
-            .map(|(buf, placed)| (buf, Some(placed)))
-            .or_else(|| host.uav_buffer(crate::hostmem::Pool::Copies, size).map(|b| (b, None)))
-    } else {
-        host.uav_buffer(crate::hostmem::Pool::Copies, size).map(|b| (b, None))
-    };
-    if made.is_none() {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
-    }
-    made
-}
-
-fn mirrored_uav_promoted(old: &Shadow) -> Option<Shadow> {
-    let (start, len) = (old.start, old.len);
-    let size = len.next_multiple_of(1 << 16);
-    let host = host()?;
-    if !crate::host::shadow_ram_ok() {
-        return None;
-    }
-    let (on_card, card_slab) = card_for_uav_promotion(size)?;
-    let mut host_slab = None;
-    let host_side = crate::ownedslab::shadow_buffer(size, true)
-        .and_then(|(buffer, place)| {
-            let mut data = std::ptr::null_mut();
-            // SAFETY: fresh `WRITE_BACK + L0` placed buffer.
-            unsafe { buffer.Map(0, None, Some(&mut data)) }.ok()?;
-            if data.is_null() {
-                return None;
-            }
-            host_slab = Some(place);
-            Some((buffer, data.cast::<u8>()))
-        })
-        .or_else(|| host.shared_buffer(crate::hostmem::Pool::Copies, size));
-    let Some((staging, data)) = host_side else {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
-        return None;
-    };
-    if !old.data.is_null() && len > 0 {
-        // SAFETY: `old` has no active flights or pending writes; both mappings span at least `len` bytes.
-        unsafe {
-            std::ptr::copy_nonoverlapping(old.data, data, len as usize);
-        }
-    }
-    crate::host::name(&staging, || format!("title buffer {start:#x}+{len:#x}"));
-    crate::host::name(&on_card, || format!("title buffer {start:#x}+{len:#x} on the card (UAV promoted)"));
-    // SAFETY: a live buffer.
-    let gpu = unsafe { on_card.GetGPUVirtualAddress() };
-    let mut shadow = Shadow::new(on_card, data, gpu, start, len);
-    shadow.slab = host_slab;
-    shadow.watched.store(old.watched.load(Ordering::Relaxed), Ordering::Relaxed);
-    {
-        let old_copied = old.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let mut new_copied = shadow.copied.lock().unwrap_or_else(|e| e.into_inner());
-        if new_copied.len() == old_copied.len() {
-            new_copied.copy_from_slice(&old_copied);
-        }
-    }
-    shadow.card = Some(Card {
-        staging,
-        before: Mutex::default(),
-        dirty: Mutex::default(),
-        has_dirty: AtomicBool::new(false),
-        sent: Mutex::default(),
-        has_sent: AtomicBool::new(false),
-        size,
-        _slab: card_slab,
-    });
-    if len > 0 {
-        shadow.card_changed(0, len as usize);
-    }
-    shadow.place.promoted();
-    Some(shadow)
-}
-
-/// Promotes non-carded mirrored buffers that experienced consecutive clean
-/// GPU-UAV-write submissions (without CPU page dirties) to VRAM-authoritative
-/// `Card` residency so future submissions avoid `take_snapshots()` + CPU diff.
-pub(crate) fn promote_uav_shadows() {
-    if !UAV_PROMOTE_PENDING.swap(false, Ordering::AcqRel) {
-        return;
-    }
-    let batch = {
-        let mut q = UAV_PROMOTIONS.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *q)
-    };
-    if batch.is_empty() {
-        return;
-    }
-    let mut moved = 0u64;
-    let mut retry = Vec::new();
-    for (start, id) in batch {
-        if moved >= UAV_PROMOTE_PER_PASS_BYTES {
-            retry.push((start, id));
-            continue;
-        }
-        let candidate = {
-            let map = buffers();
-            map.range((start, 0)..=(start, usize::MAX))
-                .find_map(|(_, e)| {
-                    e.shadow
-                        .as_ref()
-                        .filter(|s| s.id == id && s.card.is_none() && !s.owned && !s.window)
-                        .cloned()
-                })
-        };
-        let Some(copy) = candidate else { continue };
-        let len = copy.len;
-        let bytes = len.next_multiple_of(1 << 16);
-        if crate::host::flights_write(start as usize, (start + len) as usize) || copy.writes_pending() {
-            retry.push((start, id));
-            continue;
-        }
-        let Some(replacement) = mirrored_uav_promoted(&copy) else {
-            continue;
-        };
-        let replacement = Arc::new(replacement);
-        let mut map = buffers_mut();
-        if let Some(entry) = map
-            .range_mut((start, 0)..=(start, usize::MAX))
-            .map(|(_, e)| e)
-            .find(|e| e.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, &copy)))
-        {
-            if crate::host::flights_write(start as usize, (start + len) as usize) || copy.writes_pending() {
-                drop(map);
-                retry.push((start, id));
-                continue;
-            }
-            let old = entry.shadow.replace(replacement.clone()).expect("matched old shadow");
-            crate::descriptor::stage::changed(start, entry.end);
-            drop(map);
-            CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&replacement));
-            crate::host::retire(old);
-            moved += bytes;
-        }
-    }
-    if !retry.is_empty() {
-        UAV_PROMOTIONS.lock().unwrap_or_else(|e| e.into_inner()).extend(retry);
-        UAV_PROMOTE_PENDING.store(true, Ordering::Release);
-    }
-}
-
-#[cfg(test)]
-mod uav_promo_tests {
-    use super::*;
-
-    #[test]
-    fn uav_promotion_triggers_on_two_consecutive_clean_uav_submissions_and_resets_on_cpu_dirty() {
-        let p = UavPromo::new();
-        // Submission 1: first UAV write -> streak 1 (not yet promoted); duplicate in same submission ignored.
-        assert!(!p.note_uav_write(10));
-        assert!(!p.note_uav_write(10));
-        assert_eq!(p.streak.load(Ordering::Relaxed), 1);
-
-        // Intervening CPU dirty resets streak back to 0!
-        p.note_cpu_dirty();
-        assert_eq!(p.streak.load(Ordering::Relaxed), 0);
-
-        // Two consecutive clean UAV submissions promote once and deduplicate further enqueues.
-        assert!(!p.note_uav_write(11));
-        assert!(p.note_uav_write(12));
-        assert!(!p.note_uav_write(13));
-    }
 }
 
 /// For device-removed reports: the copy of title memory whose host range

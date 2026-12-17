@@ -132,6 +132,18 @@ pub fn incompatibility(exe: &Path) -> Option<String> {
     })
 }
 
+pub fn incompatibility_bytes(bytes: &[u8]) -> Option<String> {
+    check(&unavailable_v3(), &unavailable_znver4(), || {
+        inspect_baseline(bytes)
+    })
+}
+
+/// True when the current host CPU supports the Zen 4 / AVX-512 release target
+/// (`buhlo-7800x3d-rtx5080-win64.zip`).
+pub fn supports_znver4() -> bool {
+    unavailable_znver4().is_empty()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

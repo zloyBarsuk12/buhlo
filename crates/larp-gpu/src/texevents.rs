@@ -3190,10 +3190,6 @@ pub(crate) fn forget_heap_range(base: usize, end: usize) {
 /// address) back to the pager (`crate::streamed::released`).
 pub(crate) fn released(start: usize, len: usize) {
     let _ = release(start as u64, len as u64, RELEASES);
-    crate::resource::release_placed_range(
-        start as u64,
-        (start as u64).saturating_add(len as u64),
-    );
 }
 
 /// GPU memory `[at, at + len)` of the streaming allocator's arena went

@@ -65,6 +65,7 @@ impl Source {
     }
 }
 pub const ASSET_NAME: &str = "buhlo-win64.zip";
+pub const ZNVER4_ASSET_NAME: &str = "buhlo-7800x3d-rtx5080-win64.zip";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -80,6 +81,7 @@ pub struct UpdateInfo {
     pub release_name: String,
     pub release_url: String,
     pub notes: String,
+    pub asset_name: String,
     pub asset_url: Option<String>,
     pub asset_size: Option<u64>,
     pub checksums_url: Option<String>,
@@ -355,6 +357,11 @@ fn download_verified_zip(
     info: &UpdateInfo,
     dir: &Path,
 ) -> Result<NamedTempFile> {
+    let asset_name = if info.asset_name.is_empty() {
+        ASSET_NAME
+    } else {
+        info.asset_name.as_str()
+    };
     let asset_url = info
         .asset_url
         .as_deref()
@@ -388,8 +395,8 @@ fn download_verified_zip(
         sums_resp.status()
     );
     let sums_text = history::response_text(sums_resp, 64 * 1024).context("Reading SHA256SUMS.txt")?;
-    let expected_hash = parse_checksum(&sums_text, ASSET_NAME)
-        .with_context(|| format!("SHA256SUMS.txt did not contain a SHA-256 entry for {ASSET_NAME}"))?;
+    let expected_hash = parse_checksum(&sums_text, asset_name)
+        .with_context(|| format!("SHA256SUMS.txt did not contain a SHA-256 entry for {asset_name}"))?;
 
     emit_progress(
         app,
@@ -399,7 +406,7 @@ fn download_verified_zip(
         info.asset_size,
     );
     let mut response = retry_interrupted_get(|| client.get(asset_url).send())
-        .context("Downloading buhlo-win64.zip")?;
+        .with_context(|| format!("Downloading {asset_name}"))?;
     ensure!(
         response.status().is_success(),
         "Update download returned HTTP {}",
@@ -460,7 +467,7 @@ fn download_verified_zip(
     let actual_hash = format!("{:x}", hasher.finalize());
     ensure!(
         actual_hash.eq_ignore_ascii_case(&expected_hash),
-        "SHA-256 mismatch for {ASSET_NAME}: expected {expected_hash}, got {actual_hash}"
+        "SHA-256 mismatch for {asset_name}: expected {expected_hash}, got {actual_hash}"
     );
 
     Ok(temp)
@@ -502,6 +509,10 @@ fn update_shader_name(name: &str) -> bool {
 fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let normalized = raw.replace('\\', "/");
     let trimmed = normalized.trim_start_matches("./");
+    let trimmed = trimmed
+        .strip_prefix("buhlo-win64/")
+        .or_else(|| trimmed.strip_prefix("buhlo-7800x3d-rtx5080-win64/"))
+        .unwrap_or(trimmed);
     if trimmed.is_empty() || trimmed.ends_with('/') {
         return None;
     }
@@ -558,6 +569,10 @@ fn shader_inventory(file: File) -> Result<BTreeSet<PathBuf>> {
         let member = archive.by_index_raw(i)?;
         let name = member.name().replace('\\', "/");
         let name = name.trim_start_matches("./");
+        let name = name
+            .strip_prefix("buhlo-win64/")
+            .or_else(|| name.strip_prefix("buhlo-7800x3d-rtx5080-win64/"))
+            .unwrap_or(name);
         if member.is_dir() || !name.starts_with("shader-replace/") {
             continue;
         }

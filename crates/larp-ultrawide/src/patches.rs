@@ -1144,7 +1144,8 @@ fn apply_options_to_image(base: usize, o: &Options, gate: &Gate) -> bool {
     } else {
         None
     };
-    let native = o.disable_upscaling != DisableUpscaling::Off
+    let native = o.hosted
+        || o.disable_upscaling != DisableUpscaling::Off
         || full_render_scale(&read).is_some_and(|p| p.is_empty());
     let mut extra = memory_only(o, hud_at, pages_at);
     extra.extend(lighting(o, native, tiles::create_device as *const () as u64));
@@ -1245,8 +1246,8 @@ pub fn memory_patcher(o: Options) {
                     if pages_mem.is_none() { eprintln!("uw: no memory near the game for the page pool"); }
                 }
                 let pages_at = pages_mem.filter(|h| h.0 == base).map(|h| h.1.wrapping_sub(base));
-                // native: disable_upscaling, or the game's render scale is 1.0 already (a fork's VICTORY_RENDER_SCALE=1)
-                let native = o.disable_upscaling != DisableUpscaling::Off || full_render_scale(&read).is_some_and(|p| p.is_empty());
+                // native: hosted (BUHLO DLAA / live F10 upscaler_mode), disable_upscaling, or render scale 1.0
+                let native = o.hosted || o.disable_upscaling != DisableUpscaling::Off || full_render_scale(&read).is_some_and(|p| p.is_empty());
                 let mut extra = memory_only(&o, hud_at, pages_at);
                 extra.extend(lighting(&o, native, tiles::create_device as *const () as u64));
                 let extra_bad = differing(&extra, &read);

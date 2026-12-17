@@ -161,6 +161,7 @@ pub(crate) struct HostPolicy {
     // Queried only for the native Blackwell shadow workaround.
     pub driver_version: Option<u64>,
     pub shadow_od: bool,
+    pub gpu_upload_relaxed_headroom: bool,
     pub journal_startup_psos: bool,
     pub static_sampler_order_nvidia: bool,
     pub adaptive_driver_cache: bool,
@@ -229,6 +230,7 @@ impl HostPolicy {
             family,
             driver_version,
             shadow_od: affected_shadow_driver(driver_version),
+            gpu_upload_relaxed_headroom: !wine && family == GpuFamily::NvidiaBlackwell,
             journal_startup_psos: amd && wine,
             static_sampler_order_nvidia: native_nvidia,
             adaptive_driver_cache: native_nvidia,
@@ -330,6 +332,12 @@ impl HostPolicy {
             shader_opt = emit::shader_opt(), float_bits = emit::host_float_bits(),
             "host device: vendor policy"
         );
+        if self.family == GpuFamily::NvidiaBlackwell {
+            tracing::info!(
+                shadow_od = self.shadow_od,
+                "host device: NVIDIA Blackwell (RTX 50-series) ReBAR & GDDR7 profile active"
+            );
+        }
     }
 }
 

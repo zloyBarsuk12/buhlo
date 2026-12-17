@@ -647,6 +647,9 @@ fn imdct_half_inner(
     let input = &input[..n];
     let out = &mut out[..n];
     let im = &mut im[..m];
+    if kernels.try_imdct(input, out, scale, rotations, re, im) {
+        return;
+    }
     // Pre-rotation, each point stored at its bit-reversed place, which is
     // where the FFT's input permutation would move it.
     let pre = rotations
@@ -865,6 +868,8 @@ mod kernels {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) struct Kernels {
         #[cfg(target_arch = "x86_64")]
+        avx512f: bool,
+        #[cfg(target_arch = "x86_64")]
         avx2_fma: bool,
         #[cfg(target_arch = "x86_64")]
         pcm: Pcm,
@@ -893,9 +898,13 @@ mod kernels {
             } else {
                 Pcm::Sse2 // Baseline on x86-64.
             };
+            #[cfg(target_arch = "x86_64")]
+            let avx2_fma = pcm == Pcm::Avx2 && is_x86_feature_detected!("fma");
             Self {
                 #[cfg(target_arch = "x86_64")]
-                avx2_fma: pcm == Pcm::Avx2 && is_x86_feature_detected!("fma"),
+                avx512f: avx2_fma && is_x86_feature_detected!("avx512f"),
+                #[cfg(target_arch = "x86_64")]
+                avx2_fma,
                 #[cfg(target_arch = "x86_64")]
                 pcm,
             }
@@ -909,6 +918,7 @@ mod kernels {
         #[cfg(all(test, target_arch = "x86_64"))]
         pub(super) fn sse2() -> Self {
             Self {
+                avx512f: false,
                 avx2_fma: false,
                 pcm: Pcm::Sse2,
             }
@@ -935,7 +945,48 @@ mod kernels {
             }
         }
 
+        pub(super) fn try_imdct(
+            self,
+            input: &[f32],
+            out: &mut [f32],
+            scale: f32,
+            plan: &Rotations,
+            re: &mut [f64],
+            im: &mut [f64],
+        ) -> bool {
+            #[cfg(target_arch = "x86_64")]
+            {
+                let m = re.len();
+                if self.avx2_fma
+                    && (m == 4 || (m >= 8 && m.is_multiple_of(8)))
+                    && im.len() >= m
+                    && input.len() >= 2 * m
+                    && out.len() >= 2 * m
+                    && plan.pre_re.len() >= m
+                    && plan.pre_im.len() >= m
+                    && plan.post_re.len() >= m
+                    && plan.post_im.len() >= m
+                    && plan.reversed.len() >= m
+                    && plan.twiddle_re.len() >= 3
+                    && plan.twiddle_im.len() >= 3
+                {
+                    // SAFETY: select checked AVX-512F / AVX2+FMA and slice lengths were verified above.
+                    unsafe {
+                        imdct_avx2(input, out, scale, plan, &mut re[..m], &mut im[..m], self.avx512f)
+                    };
+                    return true;
+                }
+            }
+            let _ = (input, out, scale, plan, re, im);
+            false
+        }
+
         pub(super) fn late_stages(self, plan: &Rotations, re: &mut [f64], im: &mut [f64]) {
+            #[cfg(target_arch = "x86_64")]
+            if self.avx512f {
+                // SAFETY: select checked AVX-512F + AVX2 + FMA before enabling this path.
+                return unsafe { fft_avx512(plan, re, im) };
+            }
             #[cfg(target_arch = "x86_64")]
             if self.avx2_fma {
                 // SAFETY: select checked both features before enabling this path.
@@ -945,6 +996,11 @@ mod kernels {
         }
 
         pub(super) fn window_overlap(self, block: &mut [f32], window: &[f32]) {
+            #[cfg(target_arch = "x86_64")]
+            if self.avx512f {
+                // SAFETY: select checked AVX-512F before enabling this path.
+                return unsafe { window_avx512(block, window) };
+            }
             #[cfg(target_arch = "x86_64")]
             if self.avx2_fma {
                 // SAFETY: same feature check as for the FFT.
@@ -1039,6 +1095,157 @@ mod kernels {
         })
     }
 
+    // Full 4-lane f64 (`__m256d`) IMDCT synthesis: pre-rotation + bit-reversed
+    // scatter, fused in-register radix-2 stages 1 & 2, 4-lane late butterfly
+    // stages, and mirrored 4-lane post-rotation + f32 scale & interleave.
+    // Preserves bit-exact IEEE-754 parity with scalar `imdct_half_inner`.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn imdct_avx2(
+        input: &[f32],
+        out: &mut [f32],
+        scale: f32,
+        plan: &Rotations,
+        re: &mut [f64],
+        im: &mut [f64],
+        use_avx512: bool,
+    ) {
+        let m = re.len();
+        let n = m * 2;
+        let even_idx = _mm256_setr_epi32(0, 2, 4, 6, 0, 0, 0, 0);
+        let rev_odd_idx = _mm256_setr_epi32(7, 5, 3, 1, 0, 0, 0, 0);
+        for base in (0..m).step_by(4) {
+            // SAFETY: `2 * base + 8 <= n <= input.len()`, `base + 4 <= m`.
+            unsafe {
+                let front8 = _mm256_loadu_ps(input.as_ptr().add(2 * base));
+                let back8 = _mm256_loadu_ps(input.as_ptr().add(n - 8 - 2 * base));
+                let a = _mm256_cvtps_pd(_mm256_castps256_ps128(
+                    _mm256_permutevar8x32_ps(front8, even_idx),
+                ));
+                let b = _mm256_cvtps_pd(_mm256_castps256_ps128(
+                    _mm256_permutevar8x32_ps(back8, rev_odd_idx),
+                ));
+                let c = _mm256_loadu_pd(plan.pre_re.as_ptr().add(base));
+                let s = _mm256_loadu_pd(plan.pre_im.as_ptr().add(base));
+                let rv = _mm256_sub_pd(_mm256_mul_pd(a, c), _mm256_mul_pd(b, s));
+                let iv = _mm256_add_pd(_mm256_mul_pd(a, s), _mm256_mul_pd(b, c));
+                let mut r_tmp = [0.0f64; 4];
+                let mut i_tmp = [0.0f64; 4];
+                _mm256_storeu_pd(r_tmp.as_mut_ptr(), rv);
+                _mm256_storeu_pd(i_tmp.as_mut_ptr(), iv);
+                let rev = &plan.reversed[base..base + 4];
+                for lane in 0..4 {
+                    let to = rev[lane];
+                    re[to] = r_tmp[lane];
+                    im[to] = i_tmp[lane];
+                }
+            }
+        }
+
+        // Fuse FFT stage 1 (len = 2) and stage 2 (len = 4) in registers.
+        // SAFETY: `plan.twiddle_re` and `plan.twiddle_im` have at least 3 elements.
+        let cr12 = unsafe { _mm_loadu_pd(plan.twiddle_re.as_ptr().add(1)) };
+        let ci12 = unsafe { _mm_loadu_pd(plan.twiddle_im.as_ptr().add(1)) };
+        for (rc, ic) in re.chunks_exact_mut(4).zip(im.chunks_exact_mut(4)) {
+            // SAFETY: each chunk holds four contiguous f64 values.
+            unsafe {
+                let r = _mm256_loadu_pd(rc.as_ptr());
+                let i = _mm256_loadu_pd(ic.as_ptr());
+                let r_even = _mm256_movedup_pd(r);
+                let r_odd = _mm256_unpackhi_pd(r, r);
+                let r_s1 = _mm256_blend_pd::<0b1010>(
+                    _mm256_add_pd(r_even, r_odd),
+                    _mm256_sub_pd(r_even, r_odd),
+                );
+                let i_even = _mm256_movedup_pd(i);
+                let i_odd = _mm256_unpackhi_pd(i, i);
+                let i_s1 = _mm256_blend_pd::<0b1010>(
+                    _mm256_add_pd(i_even, i_odd),
+                    _mm256_sub_pd(i_even, i_odd),
+                );
+
+                let ar = _mm256_castpd256_pd128(r_s1);
+                let br = _mm256_extractf128_pd::<1>(r_s1);
+                let ai = _mm256_castpd256_pd128(i_s1);
+                let bi = _mm256_extractf128_pd::<1>(i_s1);
+                let tr = _mm_sub_pd(_mm_mul_pd(br, cr12), _mm_mul_pd(bi, ci12));
+                let ti = _mm_add_pd(_mm_mul_pd(br, ci12), _mm_mul_pd(bi, cr12));
+                let r_out = _mm256_insertf128_pd::<1>(
+                    _mm256_castpd128_pd256(_mm_add_pd(ar, tr)),
+                    _mm_sub_pd(ar, tr),
+                );
+                let i_out = _mm256_insertf128_pd::<1>(
+                    _mm256_castpd128_pd256(_mm_add_pd(ai, ti)),
+                    _mm_sub_pd(ai, ti),
+                );
+                _mm256_storeu_pd(rc.as_mut_ptr(), r_out);
+                _mm256_storeu_pd(ic.as_mut_ptr(), i_out);
+            }
+        }
+
+        // Remaining FFT butterfly stages (len = 8..=m).
+        if use_avx512 {
+            unsafe { fft_avx512(plan, re, im) };
+        } else {
+            unsafe { fft_avx2(plan, re, im) };
+        }
+
+        // Post-rotation + f64->f32 conversion + scaling + mirrored contiguous store.
+        let scale_v = _mm_set1_ps(scale);
+        let neg_zero = _mm_set1_ps(-0.0);
+        let post_quad = |at: usize| -> (__m128, __m128) {
+            // SAFETY: `at + 4 <= m`.
+            unsafe {
+                let rv = _mm256_loadu_pd(re.as_ptr().add(at));
+                let iv = _mm256_loadu_pd(im.as_ptr().add(at));
+                let c = _mm256_loadu_pd(plan.post_re.as_ptr().add(at));
+                let s = _mm256_loadu_pd(plan.post_im.as_ptr().add(at));
+                let wr = _mm256_sub_pd(_mm256_mul_pd(rv, c), _mm256_mul_pd(iv, s));
+                let wi = _mm256_add_pd(_mm256_mul_pd(rv, s), _mm256_mul_pd(iv, c));
+                let hi = _mm_mul_ps(_mm256_cvtpd_ps(wr), scale_v);
+                let lo = _mm_mul_ps(_mm_xor_ps(_mm256_cvtpd_ps(wi), neg_zero), scale_v);
+                (lo, hi)
+            }
+        };
+
+        if m == 4 {
+            let (lo, hi) = post_quad(0);
+            let hi_rev = _mm_shuffle_ps::<0x1B>(hi, hi);
+            // SAFETY: `out.len() >= 8`.
+            unsafe {
+                _mm_storeu_ps(out.as_mut_ptr(), _mm_unpacklo_ps(lo, hi_rev));
+                _mm_storeu_ps(out.as_mut_ptr().add(4), _mm_unpackhi_ps(lo, hi_rev));
+            }
+        } else {
+            for base in (0..m / 2).step_by(4) {
+                let mirror = m - 4 - base;
+                let (lo_a, hi_a) = post_quad(base);
+                let (lo_b, hi_b) = post_quad(mirror);
+                let hi_a_rev = _mm_shuffle_ps::<0x1B>(hi_a, hi_a);
+                let hi_b_rev = _mm_shuffle_ps::<0x1B>(hi_b, hi_b);
+                // SAFETY: `[2*base..2*base+8]` and `[2*mirror..2*mirror+8]` are disjoint within `0..2*m`.
+                unsafe {
+                    _mm_storeu_ps(
+                        out.as_mut_ptr().add(2 * base),
+                        _mm_unpacklo_ps(lo_a, hi_b_rev),
+                    );
+                    _mm_storeu_ps(
+                        out.as_mut_ptr().add(2 * base + 4),
+                        _mm_unpackhi_ps(lo_a, hi_b_rev),
+                    );
+                    _mm_storeu_ps(
+                        out.as_mut_ptr().add(2 * mirror),
+                        _mm_unpacklo_ps(lo_b, hi_a_rev),
+                    );
+                    _mm_storeu_ps(
+                        out.as_mut_ptr().add(2 * mirror + 4),
+                        _mm_unpackhi_ps(lo_b, hi_a_rev),
+                    );
+                }
+            }
+        }
+    }
+
     // Enter the target-feature function once for all stages. From stage
     // length eight onward each half is a multiple of four complex points.
     #[cfg(target_arch = "x86_64")]
@@ -1106,6 +1313,102 @@ mod kernels {
             let done = half / 8 * 8;
             let middle = done..2 * half - done;
             super::window_overlap(&mut block[middle.clone()], &window[middle]);
+        }
+    }
+
+    // Zen 4 (Ryzen 7 7800X3D) 512-bit AVX-512F 8-lane f64 FFT butterfly kernel:
+    // processes 8 complex f64 points per iteration on stages >= 16 and 4 points on stage 8,
+    // preserving bit-exact IEEE-754 rounding parity with scalar f64.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,avx2")]
+    unsafe fn fft_avx512(plan: &Rotations, re: &mut [f64], im: &mut [f64]) {
+        plan.late_stages(re, im, |ar, ai, br, bi, wr, wi| {
+            if ar.len() >= 8 && ar.len().is_multiple_of(8) {
+                for (((((ar, ai), br), bi), wr), wi) in ar
+                    .chunks_exact_mut(8)
+                    .zip(ai.chunks_exact_mut(8))
+                    .zip(br.chunks_exact_mut(8))
+                    .zip(bi.chunks_exact_mut(8))
+                    .zip(wr.chunks_exact(8))
+                    .zip(wi.chunks_exact(8))
+                {
+                    // SAFETY: each chunk holds 8 contiguous f64 elements, unaligned zmm loads/stores.
+                    unsafe {
+                        let a = _mm512_loadu_pd(ar.as_ptr());
+                        let b = _mm512_loadu_pd(ai.as_ptr());
+                        let c = _mm512_loadu_pd(br.as_ptr());
+                        let d = _mm512_loadu_pd(bi.as_ptr());
+                        let r = _mm512_loadu_pd(wr.as_ptr());
+                        let i = _mm512_loadu_pd(wi.as_ptr());
+                        let tr = _mm512_sub_pd(_mm512_mul_pd(c, r), _mm512_mul_pd(d, i));
+                        let ti = _mm512_add_pd(_mm512_mul_pd(c, i), _mm512_mul_pd(d, r));
+                        _mm512_storeu_pd(br.as_mut_ptr(), _mm512_sub_pd(a, tr));
+                        _mm512_storeu_pd(bi.as_mut_ptr(), _mm512_sub_pd(b, ti));
+                        _mm512_storeu_pd(ar.as_mut_ptr(), _mm512_add_pd(a, tr));
+                        _mm512_storeu_pd(ai.as_mut_ptr(), _mm512_add_pd(b, ti));
+                    }
+                }
+            } else {
+                for (((((ar, ai), br), bi), wr), wi) in ar
+                    .chunks_exact_mut(4)
+                    .zip(ai.chunks_exact_mut(4))
+                    .zip(br.chunks_exact_mut(4))
+                    .zip(bi.chunks_exact_mut(4))
+                    .zip(wr.chunks_exact(4))
+                    .zip(wi.chunks_exact(4))
+                {
+                    unsafe {
+                        let a = _mm256_loadu_pd(ar.as_ptr());
+                        let b = _mm256_loadu_pd(ai.as_ptr());
+                        let c = _mm256_loadu_pd(br.as_ptr());
+                        let d = _mm256_loadu_pd(bi.as_ptr());
+                        let r = _mm256_loadu_pd(wr.as_ptr());
+                        let i = _mm256_loadu_pd(wi.as_ptr());
+                        let tr = _mm256_sub_pd(_mm256_mul_pd(c, r), _mm256_mul_pd(d, i));
+                        let ti = _mm256_add_pd(_mm256_mul_pd(c, i), _mm256_mul_pd(d, r));
+                        _mm256_storeu_pd(br.as_mut_ptr(), _mm256_sub_pd(a, tr));
+                        _mm256_storeu_pd(bi.as_mut_ptr(), _mm256_sub_pd(b, ti));
+                        _mm256_storeu_pd(ar.as_mut_ptr(), _mm256_add_pd(a, tr));
+                        _mm256_storeu_pd(ai.as_mut_ptr(), _mm256_add_pd(b, ti));
+                    }
+                }
+            }
+        });
+    }
+
+    // Zen 4 (Ryzen 7 7800X3D) 512-bit AVX-512F 16-lane f32 window overlap kernel.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,avx2")]
+    unsafe fn window_avx512(block: &mut [f32], window: &[f32]) {
+        let half = block.len() / 2;
+        if half < 16 {
+            return unsafe { window_avx2(block, window) };
+        }
+        let (left, right) = block[..2 * half].split_at_mut(half);
+        let (wl, wr) = window[..2 * half].split_at(half);
+        let reverse = _mm512_setr_epi32(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+        for (((l, r), wi), wj) in left
+            .chunks_exact_mut(16)
+            .zip(right.rchunks_exact_mut(16))
+            .zip(wl.chunks_exact(16))
+            .zip(wr.rchunks_exact(16))
+        {
+            // SAFETY: four full 16-float chunks, disjoint outputs, unaligned zmm loads/stores.
+            unsafe {
+                let a = _mm512_loadu_ps(l.as_ptr());
+                let b = _mm512_permutexvar_ps(reverse, _mm512_loadu_ps(r.as_ptr()));
+                let i = _mm512_loadu_ps(wi.as_ptr());
+                let j = _mm512_permutexvar_ps(reverse, _mm512_loadu_ps(wj.as_ptr()));
+                let lo = _mm512_sub_ps(_mm512_mul_ps(a, j), _mm512_mul_ps(b, i));
+                let hi = _mm512_add_ps(_mm512_mul_ps(a, i), _mm512_mul_ps(b, j));
+                _mm512_storeu_ps(l.as_mut_ptr(), lo);
+                _mm512_storeu_ps(r.as_mut_ptr(), _mm512_permutexvar_ps(reverse, hi));
+            }
+        }
+        if !half.is_multiple_of(16) {
+            let done = half / 16 * 16;
+            let middle = done..2 * half - done;
+            unsafe { window_avx2(&mut block[middle.clone()], &window[middle]) };
         }
     }
 }

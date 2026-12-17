@@ -8,12 +8,9 @@
 //! not. Its memory grows with what is recorded and is reused, not given
 //! back, at its reset.
 //!
-//! Under Wine, vkd3d-proton retains command buffers across resets. RADV
-//! can keep each buffer's peak allocation in VRAM. Over a long session,
-//! heavy lists eventually grow every allocator in the pool. Release an
-//! idle allocator after [`RETIRE_AFTER_WINE`] resets to return that memory,
-//! at most once per frame. Native Windows keeps allocators indefinitely.
-//! `LARP_ALLOCATOR_RESETS` overrides either default, with zero disabling
+//! Release an idle allocator after [`RETIRE_AFTER_DEFAULT`] resets to return
+//! retained driver command buffer memory on both Windows and Wine, at most once
+//! per frame. `LARP_ALLOCATOR_RESETS` overrides the default, with zero disabling
 //! retirement.
 //!
 //! So an allocator is taken by a thread for the frame (`crate::queue`'s
@@ -123,10 +120,10 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
 
 /// About fifteen seconds for an allocator reset every frame at 40 FPS.
-const RETIRE_AFTER_WINE: u32 = 600;
+const RETIRE_AFTER_DEFAULT: u32 = 600;
 
-fn retirement_limit(asked: Option<&str>, wine: bool) -> u32 {
-    asked.and_then(|s| s.trim().parse().ok()).unwrap_or(if wine { RETIRE_AFTER_WINE } else { 0 })
+fn retirement_limit(asked: Option<&str>, _wine: bool) -> u32 {
+    asked.and_then(|s| s.trim().parse().ok()).unwrap_or(RETIRE_AFTER_DEFAULT)
 }
 
 /// A zero limit disables retirement.
@@ -151,7 +148,7 @@ static RETIRED_AT: AtomicU64 = AtomicU64::new(u64::MAX);
 
 fn claim_retirement(last: &AtomicU64, frame: u64) -> bool {
     // A delayed thread with an older frame must not reopen the current one.
-    last.fetch_update(Relaxed, Relaxed, |prev| (prev == u64::MAX || prev < frame).then_some(frame)).is_ok()
+    last.try_update(Relaxed, Relaxed, |prev| (prev == u64::MAX || prev < frame).then_some(frame)).is_ok()
 }
 
 /// Whether `pooled`, with no lease and no thread, is to be released now
@@ -209,11 +206,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retirement_defaults_to_wine_and_respects_explicit_limits() {
-        assert_eq!(retirement_limit(None, false), 0);
+    fn retirement_defaults_to_600_and_respects_explicit_limits() {
+        assert_eq!(retirement_limit(None, false), 600);
         assert_eq!(retirement_limit(None, true), 600);
+        assert_eq!(retirement_limit(Some(" 0 "), false), 0);
         assert_eq!(retirement_limit(Some(" 0 "), true), 0);
         assert_eq!(retirement_limit(Some("12"), false), 12);
+        assert_eq!(retirement_limit(Some("invalid"), false), 600);
         assert_eq!(retirement_limit(Some("invalid"), true), 600);
     }
 

@@ -452,6 +452,27 @@ impl Replacements {
     /// All lookups (including untranslated programs) and the warm manifest
     /// must agree. A missing or refused sidecar never falls back to -O3.
     fn active(&self, key: ReplacementKey, use_od: bool) -> Option<&File> {
+        self.active_for_heap(
+            key,
+            use_od,
+            crate::descriptor::view_heap_limit(),
+            crate::descriptor::heap_view_slot(),
+        )
+    }
+
+    fn active_for_heap(
+        &self,
+        key: ReplacementKey,
+        use_od: bool,
+        view_limit: u32,
+        heap_view: u32,
+    ) -> Option<&File> {
+        // Shipped replacement shaders hardcode portable view-heap constants
+        // (`606782`, `606783`, `999999`), so bypass all replacements when the
+        // host view heap uses uncapped or non-portable limits.
+        if view_limit != 999_999 || heap_view != 606_783 {
+            return None;
+        }
         let base = self.files.get(&key)?;
         if base.uses_promoted_bindings() && !larp_shader::emit::promote_bindings_enabled() {
             return None;
@@ -460,8 +481,8 @@ impl Replacements {
             larp_shader::emit::host_is_amd(),
             crate::host::on_wine(),
             larp_shader::emit::host_max_wave(),
-            larp_shader::emit::view_heap_limit(),
-            larp_shader::emit::heap_view_slot(),
+            view_limit,
+            heap_view,
         ) {
             return None;
         }
@@ -804,7 +825,7 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         tracing::warn!(
             file = %file.path.display(),
             "shader replacement refused: {why}. \
-             Using the translation. Reinstall with VODKA-Setup.exe or extract the full vodka-win64.zip."
+             Using the translation. Reinstall with BUHLO-Setup.exe or extract the full buhlo-win64.zip."
         );
         false
     });
@@ -2120,5 +2141,28 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{hash}.tuavs: {e}"));
             assert!(!cbvs.is_empty() && !srvs.is_empty() && !tsrvs.is_empty() && !tuavs.is_empty());
         }
+    }
+
+    #[test]
+    fn all_replacements_require_portable_heap_layout_and_refusal_mentions_buhlo() {
+        let pixel = (SHADOW.0, "pixel");
+        let other = (ReplacementHash(42), "compute");
+        let folder = Replacements {
+            files: [(SHADOW, test_file(1)), (pixel, test_file(2)), (other, test_file(3))].into(),
+            shadow_od: OnceLock::from(Some(test_file(4))),
+        };
+        for key in [SHADOW, pixel, other] {
+            assert!(folder.active_for_heap(key, false, 999_999, 606_783).is_some());
+            assert!(folder.active_for_heap(key, true, 999_999, 606_783).is_some());
+            // Uncapped view heap (`LARP_UNCAPPED_VIEWS=1`) or mismatched heap_view_slot must bypass all replacements.
+            assert!(folder.active_for_heap(key, false, 2_097_151, 1_703_935).is_none());
+            assert!(folder.active_for_heap(key, true, 2_097_151, 1_703_935).is_none());
+            assert!(folder.active_for_heap(key, false, 999_999, 606_782).is_none());
+            assert!(folder.active_for_heap(key, false, 0, 1).is_none());
+        }
+        assert!(include_str!("shader_replace.rs").contains("BUHLO-Setup.exe"));
+        assert!(include_str!("shader_replace.rs").contains("buhlo-win64.zip"));
+        assert!(!include_str!("shader_replace.rs").contains(&format!("{}-Setup.exe", "VODKA")));
+        assert!(!include_str!("shader_replace.rs").contains(&format!("{}-win64.zip", "vodka")));
     }
 }

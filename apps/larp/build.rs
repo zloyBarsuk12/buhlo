@@ -41,14 +41,19 @@ fn main() {
     build_id();
 }
 
-/// Embeds `VODKA_BUILD_ID` (set by `scripts/build-release.ps1` to the commit
-/// and a per-build nonce; `dev` otherwise) as `BUILD_ID` in `main.rs`. The
-/// release script looks for that exact text in the executable it packages,
-/// so it cannot ship an executable left over from an earlier build.
+/// Embeds `BUHLO_BUILD_ID` (falling back to `VODKA_BUILD_ID`, else `dev`) as
+/// `BUILD_ID` in `main.rs`, and emits both `BUHLO_BUILD_ID` and
+/// `VODKA_BUILD_ID` for build/release scripts.
 fn build_id() {
+    println!("cargo:rerun-if-env-changed=BUHLO_BUILD_ID");
     println!("cargo:rerun-if-env-changed=VODKA_BUILD_ID");
-    let id = std::env::var("VODKA_BUILD_ID").ok().filter(|v| !v.is_empty());
-    println!("cargo:rustc-env=VODKA_BUILD_ID={}", id.as_deref().unwrap_or("dev"));
+    let id = std::env::var("BUHLO_BUILD_ID")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var("VODKA_BUILD_ID").ok().filter(|v| !v.is_empty()));
+    let id = id.as_deref().unwrap_or("dev");
+    println!("cargo:rustc-env=BUHLO_BUILD_ID={id}");
+    println!("cargo:rustc-env=VODKA_BUILD_ID={id}");
 }
 
 /// A replacement's stage names and dxc's target profiles.
@@ -87,15 +92,26 @@ fn dxc() -> PathBuf {
     #[cfg(windows)]
     {
         let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
-        let mut found: Vec<PathBuf> = std::fs::read_dir(kits)
+        let mut found: Vec<(Vec<u32>, PathBuf)> = std::fs::read_dir(kits)
             .into_iter()
             .flatten()
             .flatten()
-            .map(|version| version.path().join("x64").join("dxc.exe"))
-            .filter(|exe| exe.is_file())
+            .filter_map(|version| {
+                let exe = version.path().join("x64").join("dxc.exe");
+                if !exe.is_file() {
+                    return None;
+                }
+                let tuple = version
+                    .file_name()
+                    .to_string_lossy()
+                    .split('.')
+                    .filter_map(|s| s.parse::<u32>().ok())
+                    .collect::<Vec<_>>();
+                Some((tuple, exe))
+            })
             .collect();
         found.sort();
-        if let Some(newest) = found.pop() {
+        if let Some((_, newest)) = found.pop() {
             return newest;
         }
     }
@@ -124,9 +140,12 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str) -> Resu
 /// shader folder that way. Stage the same files beside other Cargo builds.
 fn stage_replacements(out: &Path, built: &[PathBuf]) {
     let cargo_out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
-    // <profile>/build/larp-<hash>/out
-    let Some(bin) = cargo_out.ancestors().nth(2)
-        .filter(|p| p.ends_with("build")).and_then(Path::parent) else {
+    // <profile>/build/larp-<hash>/out or <profile>/build/larp/<hash>/out (Cargo 1.100+)
+    let Some(bin) = cargo_out
+        .ancestors()
+        .find(|p| p.file_name() == Some(std::ffi::OsStr::new("build")))
+        .and_then(Path::parent)
+    else {
         println!("cargo:warning=Cannot locate the profile folder from {}", cargo_out.display());
         return;
     };

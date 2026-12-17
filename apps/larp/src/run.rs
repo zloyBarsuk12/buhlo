@@ -70,6 +70,9 @@ pub fn run(
     // DirectStorage's decoded results, beside the translations.
     larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
     let image = larp_loader::load(&prepared, &images)?;
+    if execute {
+        larp_ultrawide::apply_to_image(image.base());
+    }
     // The title's watchdog is fed while a draw or dispatch waits for its
     // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").
     if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &prepared.original_hash) {

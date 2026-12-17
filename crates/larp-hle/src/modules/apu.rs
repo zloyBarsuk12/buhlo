@@ -235,7 +235,7 @@ unsafe impl Sync for Slot {}
 
 impl Slot {
     fn is_done(&self) -> bool {
-        self.done.load(Ordering::Acquire)
+        self.done.load(Ordering::SeqCst)
     }
 }
 
@@ -295,10 +295,10 @@ fn run(job: Job) {
     // SAFETY: final access by the sole producer, before publishing done.
     unsafe { slot.result.get().write(result) };
     if signal {
-        shared.owed.fetch_add(1, Ordering::AcqRel);
+        shared.owed.fetch_add(1, Ordering::SeqCst);
     }
-    slot.done.store(true, Ordering::Release);
-    if shared.event != 0 && (signal || (wake_owed && shared.owed.load(Ordering::Acquire) != 0)) {
+    slot.done.store(true, Ordering::SeqCst);
+    if shared.event != 0 && (signal || (wake_owed && shared.owed.load(Ordering::SeqCst) != 0)) {
         // SAFETY: our event, closed only once `in_flight` reaches zero.
         unsafe { SetEvent(shared.event as HANDLE) };
     }
@@ -659,7 +659,7 @@ pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuR
     }
     let slot = state.results.pop_front().expect("checked front");
     if slot.signal {
-        connection.shared.owed.fetch_sub(1, Ordering::AcqRel);
+        connection.shared.owed.fetch_sub(1, Ordering::SeqCst);
     }
     // SAFETY: is_done acquired this slot's publication under the queue lock.
     let result = unsafe { slot.result.get().read() };
@@ -737,7 +737,7 @@ fn out_of_order_worker_completion_only_publishes_the_ready_prefix() {
         let stream = unsafe { out.assume_init() }.id.stream;
         assert_eq!(stream, expected);
     }
-    assert_eq!(connection.shared.owed.load(Ordering::Acquire), 0);
+    assert_eq!(connection.shared.owed.load(Ordering::SeqCst), 0);
     assert_eq!(XApuDisconnect(handle), S_OK);
     worker.join().unwrap();
 }

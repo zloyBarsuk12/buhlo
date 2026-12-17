@@ -335,8 +335,13 @@ fn keep_small_for(
     compute: bool,
     number: u64,
     (lease, list): Small,
-    held: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    mut held: Vec<std::sync::Arc<crate::shadow::Shadow>>,
 ) {
+    if !held.is_empty() {
+        // Retire held shadow buffers immediately on submission completion rather
+        // than pinning them while pooled lists sit idle in `SMALL_LISTS`.
+        retire(std::mem::take(&mut held));
+    }
     lease.closed();
     let pool = if compute { &SMALL_COMPUTE_LISTS } else { &SMALL_LISTS };
     pool.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list, held));
@@ -961,6 +966,27 @@ fn sweep() {
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+}
+
+/// Detach completed leases and held vectors while the pool is locked so
+/// neither command allocators nor `Shadow` buffers stay pinned on idle lists.
+fn completed_small_entries<'a, L: 'a, H: 'a>(
+    entries: impl Iterator<Item = (u64, &'a mut Option<L>, &'a mut Vec<H>)>,
+    finished: u64,
+) -> (Vec<L>, Vec<H>) {
+    let mut leases = Vec::new();
+    let mut held_items = Vec::new();
+    for (n, lease, held) in entries {
+        if n <= finished {
+            if let Some(l) = lease.take() {
+                leases.push(l);
+            }
+            if !held.is_empty() {
+                held_items.append(held);
+            }
+        }
+    }
+    (leases, held_items)
 }
 
 /// Detach completed leases while the pool is locked. The native allocator
@@ -2737,6 +2763,13 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         if let Some(max) = wave {
             tracing::info!(min = o1.WaveLaneCountMin, max, "host device: wave lanes");
         }
+        if policy.family == crate::vendor::GpuFamily::NvidiaBlackwell {
+            tracing::info!(
+                vram_mib = desc.DedicatedVideoMemory >> 20,
+                shadow_od = policy.shadow_od,
+                "host device: NVIDIA Blackwell (RTX 50-series) ReBAR & GDDR7 profile active"
+            );
+        }
         if policy.vendor == crate::vendor::Vendor::Nvidia {
             if usage.needs_streamline(crate::xefg::on()) {
                 crate::streamline::init(&device);
@@ -3405,11 +3438,14 @@ mod closing {
         unsafe { list.Close() }.err().map_or(0, |e| e.code().0)
     }
 
+    pub(super) fn async_close_enabled(val: Option<&str>) -> bool {
+        !val.is_some_and(|v| matches!(v.trim(), "0" | "false" | "FALSE" | "off" | "OFF"))
+    }
+
     fn closer() -> Option<&'static Closer<ID3D12GraphicsCommandList>> {
         static CLOSER: OnceLock<Option<Arc<Closer<ID3D12GraphicsCommandList>>>> = OnceLock::new();
         CLOSER.get_or_init(|| {
-            // Opt-in until matched route benchmarks and the visual gate confirm it.
-            let on = std::env::var("LARP_ASYNC_CLOSE").is_ok_and(|v| v.trim() == "1");
+            let on = async_close_enabled(std::env::var("LARP_ASYNC_CLOSE").ok().as_deref());
             tracing::info!(on, "perf: async command-list close worker (LARP_ASYNC_CLOSE)");
             if !on {
                 return None;
@@ -4442,7 +4478,7 @@ fn zeros_copy_source(host: &Host) -> Option<&'static ID3D12Resource> {
     ZEROS
         .get_or_init(|| {
             const LEN: u64 = 0x1_0000;
-            let (buffer, data) = host.upload_buffer(Pool::Bind, LEN)?;
+            let (buffer, data) = host.dynamic_upload_buffer(Pool::Bind, LEN)?;
             name(&buffer, || "promoted root SRV zero-pad source".into());
             // SAFETY: upload buffer mapped for `LEN` bytes, zero-initialized once.
             unsafe { std::ptr::write_bytes(data, 0, LEN as usize) };
@@ -5732,7 +5768,7 @@ impl HeapScatter {
         }
         drop(bufs);
         let cap = need_bytes.max(256 * 1024).next_multiple_of(256 * 1024);
-        let (buffer, data) = host.upload_buffer(Pool::Upload, cap)?;
+        let (buffer, data) = host.dynamic_upload_buffer(Pool::Upload, cap)?;
         name(&buffer, || "heap scatter entries".into());
         // SAFETY: a live upload buffer.
         let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
@@ -9711,14 +9747,18 @@ impl Host {
         let kind = crate::queues::allocator_kind(compute);
         let is_compute = kind == crate::allocators::COMPUTE;
         let finished = FINISHED.load(Ordering::Acquire);
-        let (leases, kept) = {
+        let (leases, held_drained, kept) = {
             let pool_lock = if is_compute { &SMALL_COMPUTE_LISTS } else { &SMALL_LISTS };
             let mut pool = pool_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let leases = completed_leases(pool.iter_mut().map(|(n, lease, ..)| (*n, lease)), finished);
+            let (leases, held_drained) = completed_small_entries(
+                pool.iter_mut().map(|(n, lease, _, held)| (*n, lease, held)),
+                finished,
+            );
             let kept = pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i));
-            (leases, kept)
+            (leases, held_drained, kept)
         };
         drop(leases);
+        drop(held_drained);
         let list = match kept {
             Some((_, _, list, held)) => {
                 drop(held);
@@ -12845,6 +12885,7 @@ impl Host {
         let mut submitted = submitted.unwrap_or_else(|| self.submitted.lock().unwrap_or_else(|e| e.into_inner()));
         let locked = std::time::Instant::now();
         crate::cardmem::placeline::mover();
+        crate::shadow::promote_uav_shadows();
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
         submitting(1, runs.len());
@@ -14064,7 +14105,7 @@ impl HostList {
         let can_park = can_park && crate::capture::folder().is_none() && !crate::passrec::on();
         if can_park
             && PENDING_CLOSES
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < MOST_PENDING_CLOSES).then_some(n + 1))
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < MOST_PENDING_CLOSES).then_some(n + 1))
                 .is_ok()
         {
             *self.close_state() = closing::State::Parked;
@@ -15415,7 +15456,7 @@ impl HostList {
     ///
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        let (buffer, data) = host.upload_buffer(Pool::Upload, size)?;
+        let (buffer, data) = host.dynamic_upload_buffer(Pool::Upload, size)?;
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
         Some((buffer, data))
@@ -18734,6 +18775,46 @@ impl Host {
         })
     }
 
+    /// Whether dynamic upload/feed slabs may use `D3D12_HEAP_TYPE_GPU_UPLOAD`:
+    /// requires `GPUUploadHeapSupported` and either `LARP_GPU_UPLOAD=1`, at
+    /// least 12 GiB of remaining local VRAM budget headroom, or a 16+ GiB
+    /// VRAM class card (`budget >= 13 GiB`, such as RTX 5080 Blackwell) with
+    /// at least 2.5 GiB (Blackwell) / 3.5 GiB (other) remaining safety headroom
+    /// (`LARP_GPU_UPLOAD=0` disables).
+    pub(crate) fn gpu_upload_slabs_allowed(&self) -> bool {
+        static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+        let ovr = *OVERRIDE.get_or_init(|| {
+            parse_gpu_upload_override(std::env::var("LARP_GPU_UPLOAD").ok().as_deref())
+        });
+        let figures = crate::cardmem::figures();
+        let is_blackwell = crate::vendor::policy().family == crate::vendor::GpuFamily::NvidiaBlackwell;
+        gpu_upload_policy(
+            self.card_mapped_supported(),
+            ovr,
+            figures.map(|f| f.budget),
+            figures.map(|f| f.budget.saturating_sub(f.used)),
+            is_blackwell,
+        )
+    }
+
+    /// Dynamic upload/feed slab buffer: uses `D3D12_HEAP_TYPE_GPU_UPLOAD` when
+    /// [`Self::gpu_upload_slabs_allowed`] holds, falling back automatically to
+    /// `D3D12_HEAP_TYPE_UPLOAD` ([`Self::upload_buffer`]) if VRAM headroom is
+    /// insufficient or `GPU_UPLOAD` creation/mapping fails.
+    #[track_caller]
+    pub(crate) fn dynamic_upload_buffer(
+        &self,
+        pool: Pool,
+        size: u64,
+    ) -> Option<(ID3D12Resource, *mut u8)> {
+        if self.gpu_upload_slabs_allowed()
+            && let Some(made) = self.card_mapped_buffer(pool, size)
+        {
+            return Some(made);
+        }
+        self.upload_buffer(pool, size)
+    }
+
     /// [`Host::card_mapped_buffer`], with `uav` one shaders may also write
     /// (unordered access).
     pub(crate) fn card_mapped_buffer_as(
@@ -18758,24 +18839,26 @@ impl Host {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
+        let read = D3D12_RANGE::default();
         let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of a CPU-visible buffer.
+        // SAFETY: plain creation and write-only mapping of a CPU-visible buffer.
         let made = unsafe {
             self.device
                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    b.Map(0, None, Some(&mut data))
+                    b.Map(0, Some(&raw const read), Some(&mut data))
                 })
         };
         match made {
-            Ok(()) => Some((
+            Ok(()) if !data.is_null() => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &heap, b);
                     note_buffer("mapped in the card's memory", b, size);
                 })?,
                 data.cast(),
             )),
+            Ok(()) => None,
             Err(e) => {
                 tracing::warn!(error = %e, size, "host buffers: no buffer in the card's memory that the CPU maps");
                 None
@@ -19031,6 +19114,47 @@ impl Host {
                 None
             }
         }
+    }
+}
+
+const GPU_UPLOAD_HEADROOM_BYTES: u64 = 12 << 30;
+const GPU_UPLOAD_16G_BUDGET_FLOOR: u64 = 13 << 30;
+const GPU_UPLOAD_BLACKWELL_RESERVE_BYTES: u64 = 5 << 29; // 2.5 GiB safety margin on RTX 5080 / 5090
+const GPU_UPLOAD_16G_RESERVE_BYTES: u64 = 7 << 29; // 3.5 GiB safety margin on other 16+ GiB cards
+
+fn parse_gpu_upload_override(val: Option<&str>) -> Option<bool> {
+    match val.map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        Some(v) if v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") => Some(true),
+        Some(v) if v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => Some(false),
+        _ => None,
+    }
+}
+
+fn gpu_upload_policy(
+    supported: bool,
+    ovr: Option<bool>,
+    budget_bytes: Option<u64>,
+    headroom_bytes: Option<u64>,
+    is_blackwell: bool,
+) -> bool {
+    if !supported {
+        return false;
+    }
+    match ovr {
+        Some(on) => on,
+        None => headroom_bytes.is_some_and(|free| {
+            if free >= GPU_UPLOAD_HEADROOM_BYTES {
+                return true;
+            }
+            let reserve = if is_blackwell {
+                GPU_UPLOAD_BLACKWELL_RESERVE_BYTES
+            } else {
+                GPU_UPLOAD_16G_RESERVE_BYTES
+            };
+            budget_bytes.is_some_and(|b| b >= GPU_UPLOAD_16G_BUDGET_FLOOR) && free >= reserve
+        }),
     }
 }
 
@@ -20866,11 +20990,53 @@ mod lazy_touch_and_submit_tests {
 
     #[test]
     fn completed_leases_detach_once_and_leave_in_flight_entries() {
-        let mut pool = [(1, Some(11)), (3, Some(33)), (2, Some(22)), (0, None)];
-        assert_eq!(completed_leases(pool.iter_mut().map(|(n, l)| (*n, l)), 2), [11, 22]);
-        assert!(completed_leases(pool.iter_mut().map(|(n, l)| (*n, l)), 2).is_empty());
+        let mut pool = [
+            (1, Some(11), vec![101, 102]),
+            (3, Some(33), vec![301]),
+            (2, Some(22), vec![201]),
+            (0, None, Vec::new()),
+        ];
+        assert_eq!(
+            completed_small_entries(pool.iter_mut().map(|(n, l, h)| (*n, l, h)), 2),
+            (vec![11, 22], vec![101, 102, 201])
+        );
+        assert_eq!(
+            completed_small_entries(pool.iter_mut().map(|(n, l, h)| (*n, l, h)), 2),
+            (Vec::new(), Vec::new())
+        );
+        assert_eq!(pool[0].2, Vec::<i32>::new());
+        assert_eq!(pool[2].2, Vec::<i32>::new());
         assert_eq!(pool[1].1, Some(33));
-        assert_eq!(completed_leases(pool.iter_mut().map(|(n, l)| (*n, l)), 3), [33]);
+        assert_eq!(pool[1].2, vec![301]);
+        assert_eq!(
+            completed_small_entries(pool.iter_mut().map(|(n, l, h)| (*n, l, h)), 3),
+            (vec![33], vec![301])
+        );
+
+        let mut copy_pool = [(1, Some(11)), (3, Some(33)), (2, Some(22)), (0, None)];
+        assert_eq!(completed_leases(copy_pool.iter_mut().map(|(n, l)| (*n, l)), 2), [11, 22]);
+        assert!(completed_leases(copy_pool.iter_mut().map(|(n, l)| (*n, l)), 2).is_empty());
+
+        assert!(closing::async_close_enabled(None));
+        assert!(closing::async_close_enabled(Some("1")));
+        assert!(!closing::async_close_enabled(Some(" 0 ")));
+        assert!(!closing::async_close_enabled(Some("false")));
+        assert!(!closing::async_close_enabled(Some("off")));
+
+        assert_eq!(parse_gpu_upload_override(None), None);
+        assert_eq!(parse_gpu_upload_override(Some("auto")), None);
+        assert_eq!(parse_gpu_upload_override(Some("1")), Some(true));
+        assert_eq!(parse_gpu_upload_override(Some("0")), Some(false));
+        assert!(!gpu_upload_policy(false, Some(true), Some(24 << 30), Some(24 << 30), true));
+        assert!(gpu_upload_policy(true, Some(true), Some(8 << 30), Some(4 << 30), false));
+        assert!(!gpu_upload_policy(true, Some(false), Some(24 << 30), Some(24 << 30), true));
+        assert!(!gpu_upload_policy(true, None, None, Some((12 << 30) - 1), false));
+        assert!(gpu_upload_policy(true, None, None, Some(12 << 30), false));
+        // RTX 5080 (16 GB GDDR7 -> ~14.6 GiB DXGI budget) keeps ReBAR GPU_UPLOAD down to 2.5 GiB reserve:
+        assert!(gpu_upload_policy(true, None, Some(14 << 30), Some(5 << 29), true));
+        assert!(!gpu_upload_policy(true, None, Some(14 << 30), Some((5 << 29) - 1), true));
+        assert!(!gpu_upload_policy(true, None, Some(11 << 30), Some(4 << 30), true));
+        assert!(!gpu_upload_policy(true, None, None, None, true));
     }
 
     #[test]

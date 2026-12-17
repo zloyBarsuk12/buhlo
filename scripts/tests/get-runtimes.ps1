@@ -2,7 +2,7 @@
 # Run under Windows PowerShell 5.1 or pwsh. All runtime invocations use -WhatIf.
 $ErrorActionPreference = 'Stop'
 $temp = [IO.Path]::GetTempPath()
-$fixture = Join-Path $temp ('vodka-runtimes-[test]-' + [guid]::NewGuid().ToString('N'))
+$fixture = Join-Path $temp ('buhlo-runtimes-[test]-' + [guid]::NewGuid().ToString('N'))
 $installer = Join-Path $fixture 'scripts/get-runtimes.ps1'
 $shell = if ($PSVersionTable.PSEdition -eq 'Desktop') { 'powershell.exe' } elseif ($IsWindows) { 'pwsh.exe' } else { 'pwsh' }
 $shell = Join-Path $PSHOME $shell
@@ -43,13 +43,47 @@ function Test-RuntimeArray {
     if (Get-VerificationError $file $hash) { throw 'A matching SHA-256 was rejected.' }
     if ((Get-VerificationError $file ('0' * 64)) -notmatch $hash) { throw 'SHA-256 mismatch was not reported.' }
 
-    # Keep the trust and publisher checks offline, including a misleading CN prefix.
+    # Keep the trust and publisher checks offline, including AMD Inc. suffixes and misleading CN prefixes.
+    function New-FakeCert([string]$SimpleName) {
+        $cert = [pscustomobject]@{ SimpleName = $SimpleName }
+        $cert | Add-Member -MemberType ScriptMethod -Name GetNameInfo -Value {
+            param([Security.Cryptography.X509Certificates.X509NameType]$Type, [bool]$ForIssuer)
+            if ($Type -eq [Security.Cryptography.X509Certificates.X509NameType]::SimpleName -and -not $ForIssuer) {
+                return $this.SimpleName
+            }
+            $null
+        }
+        $cert
+    }
     function Get-AuthenticodeSignature { $result }
-    $result = @{ Status = 'Valid'; SignerCertificate = @{ Subject = 'CN=Example Corp, O=Example Corp' } }
+    $result = @{ Status = 'Valid'; SignerCertificate = (New-FakeCert 'Example Corp') }
     if (Get-VerificationError $file $hash 'Example Corp') { throw 'Valid publisher was rejected.' }
     if (-not (Get-VerificationError $file $hash 'Example')) { throw 'Partial publisher name was accepted.' }
     $result.Status = 'NotTrusted'
     if (-not (Get-VerificationError $file $hash 'Example Corp')) { throw 'Untrusted signature was accepted.' }
+
+    foreach ($amdCn in 'Advanced Micro Devices', 'Advanced Micro Devices, Inc.', 'Advanced Micro Devices Inc.', 'Advanced Micro Devices, Inc') {
+        $result = @{ Status = 'Valid'; SignerCertificate = (New-FakeCert $amdCn) }
+        if (Get-VerificationError $file $hash 'Advanced Micro Devices') { throw "Valid AMD CN '$amdCn' was rejected." }
+    }
+    foreach ($good in @(
+        @('NVIDIA Corporation', 'NVIDIA Corporation'),
+        @('Intel Corporation', 'Intel Corporation'),
+        @('Microsoft Corporation', 'Microsoft Corporation')
+    )) {
+        $result = @{ Status = 'Valid'; SignerCertificate = (New-FakeCert $good[0]) }
+        if (Get-VerificationError $file $hash $good[1]) { throw "Valid signer '$($good[0])' was rejected." }
+    }
+    foreach ($spoof in @(
+        @('Advanced Micro Devices Evil Corp', 'Advanced Micro Devices'),
+        @('Advanced Micro Devices, Inc. Spoof', 'Advanced Micro Devices'),
+        @('NVIDIA Corporation Fake', 'NVIDIA Corporation'),
+        @('Intel Corporation Fake', 'Intel Corporation'),
+        @('Microsoft Corporation Fake', 'Microsoft Corporation')
+    )) {
+        $result = @{ Status = 'Valid'; SignerCertificate = (New-FakeCert $spoof[0]) }
+        if (-not (Get-VerificationError $file $hash $spoof[1])) { throw "Spoofed signer '$($spoof[0])' was accepted." }
+    }
 }
 
 try {

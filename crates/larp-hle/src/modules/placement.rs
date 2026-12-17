@@ -274,10 +274,37 @@ fn mode() -> Mode {
     })
 }
 
+/// Largest single L3 cache domain in bytes reported by Windows (`GetLogicalProcessorInformationEx`),
+/// or `0` when unavailable. On AMD Ryzen 7 7800X3D this is `96 MiB` (`100_663_296` bytes).
+pub fn largest_l3_cache_bytes() -> u64 {
+    static L3_BYTES: OnceLock<u64> = OnceLock::new();
+    *L3_BYTES.get_or_init(|| {
+        const ENTRY: usize = 56;
+        described(CACHE)
+            .unwrap_or_default()
+            .iter()
+            .filter(|entry| entry.len() >= ENTRY && entry[8] == 3 && word(entry, 48, 2) == 0)
+            .map(|entry| word(entry, 12, 4))
+            .max()
+            .unwrap_or(0)
+    })
+}
+
+/// True when the host CPU exposes at least 64 MiB of L3 cache per CCD (AMD 3D V-Cache, e.g. Ryzen 7 7800X3D).
+pub fn has_3d_vcache() -> bool {
+    largest_l3_cache_bytes() >= (64 << 20)
+}
+
 /// Reads the mode and, in fast or primary mode, which processors threads are
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
+    if has_3d_vcache() {
+        tracing::info!(
+            l3_mib = largest_l3_cache_bytes() >> 20,
+            "thread placement: AMD 3D V-Cache detected (Ryzen X3D unified L3)"
+        );
+    }
     if let Some(mask) = bound_to() {
         larp_gpu::set_frame_threads(mask.count_ones() as usize);
         larp_gpu::on_frame_thread(frame_thread);

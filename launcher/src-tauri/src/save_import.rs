@@ -152,12 +152,52 @@ fn current_version(dir: &Path) -> io::Result<Option<(PathBuf, save_layout::Manif
 
 // A slot name is only unique within its profile and title. Keep these separate
 // from storage names (legacy and versioned directories can denote the same slot).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Slot {
     profile: String,
     title: String,
     name: String,
+}
+
+impl Slot {
+    #[cfg(windows)]
+    fn cmp_key(&self) -> (String, String, &str) {
+        (
+            self.profile.to_ascii_lowercase(),
+            self.title.to_ascii_lowercase(),
+            self.name.as_str(),
+        )
+    }
+
+    #[cfg(not(windows))]
+    fn cmp_key(&self) -> (&str, &str, &str) {
+        (
+            self.profile.as_str(),
+            self.title.as_str(),
+            self.name.as_str(),
+        )
+    }
+}
+
+impl PartialEq for Slot {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp_key() == other.cmp_key()
+    }
+}
+
+impl Eq for Slot {}
+
+impl PartialOrd for Slot {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Slot {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.cmp_key().cmp(&other.cmp_key())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -348,7 +388,7 @@ fn copy_tree(from: &Path, to: &Path) -> Result<u64> {
             if metadata.is_dir() {
                 ensure!(
                     Some(entry.file_name().as_os_str()) != staging_name,
-                    "Choose a save folder separate from the current VODKA saves."
+                    "Choose a save folder separate from the current BUHLO saves."
                 );
                 pending.push((entry.path(), target));
             } else {
@@ -397,7 +437,7 @@ pub(crate) fn separate_source(source: &Path, data_dir: &Path) -> Result<PathBuf>
         || (parent == to
             && (from.starts_with(&resolved) || same_file::is_same_file(&from, &resolved)?))
     {
-        bail!("Choose a save folder separate from the current VODKA saves.");
+        bail!("Choose a save folder separate from the current BUHLO saves.");
     }
     Ok(from)
 }
@@ -457,6 +497,190 @@ pub struct Imported {
     message: String,
 }
 
+fn same_entry_name(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    #[cfg(windows)]
+    {
+        a.eq_ignore_ascii_case(b)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn find_matching_child(dir: &Path, name: &std::ffi::OsStr) -> io::Result<Option<PathBuf>> {
+    if !dir.try_exists()? {
+        return Ok(None);
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if same_entry_name(&entry.file_name(), name) {
+            return Ok(Some(entry.path()));
+        }
+    }
+    Ok(None)
+}
+
+fn resolve_child_dir(parent: &Path, name: &std::ffi::OsStr) -> io::Result<PathBuf> {
+    Ok(find_matching_child(parent, name)?.unwrap_or_else(|| parent.join(name)))
+}
+
+fn remove_staged_path(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() && !linked(&meta) => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn copy_plain_file(source: &Path, target: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(source)
+        .with_context(|| format!("Checking {}", source.display()))?;
+    if linked(&metadata) || !metadata.is_file() {
+        bail!(
+            "Choose a plain copy of your saves without links or special files. Found {}",
+            source.display()
+        );
+    }
+    let mut input =
+        fs::File::open(source).with_context(|| format!("Opening {}", source.display()))?;
+    let mut output =
+        fs::File::create_new(target).with_context(|| format!("Creating {}", target.display()))?;
+    let bytes =
+        io::copy(&mut input, &mut output).with_context(|| format!("Copying {}", source.display()))?;
+    ensure!(
+        bytes == metadata.len(),
+        "Save changed while copying {}",
+        source.display()
+    );
+    output
+        .set_modified(metadata.modified()?)
+        .with_context(|| format!("Preserving the save date on {}", target.display()))?;
+    Ok(())
+}
+
+fn copy_active_entry(source: &Path, target: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(source)
+        .with_context(|| format!("Checking {}", source.display()))?;
+    if linked(&metadata) || !(metadata.is_file() || metadata.is_dir()) {
+        bail!(
+            "Choose a plain copy of your saves without links or special files. Found {}",
+            source.display()
+        );
+    }
+    if metadata.is_dir() {
+        copy_tree(source, target)?;
+    } else {
+        copy_plain_file(source, target)?;
+    }
+    Ok(())
+}
+
+fn is_sarc_container(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if let Some(prefix) = versioned_name(path) {
+        return prefix.starts_with("SARC");
+    }
+    name.starts_with("SARC") && !name.contains('.')
+}
+
+fn logical_container_name(path: &Path) -> Option<String> {
+    if let Some(prefix) = versioned_name(path) {
+        return Some(save_layout::legacy_name(prefix).unwrap_or_else(|| prefix.to_owned()));
+    }
+    let name = path.file_name()?.to_str()?;
+    (!name.contains('.')).then(|| save_layout::legacy_name(name))?
+}
+
+fn remove_container_variants(staged_title: &Path, logical_name: &str) -> io::Result<()> {
+    if let Some(existing) = find_matching_child(staged_title, std::ffi::OsStr::new(logical_name))? {
+        remove_staged_path(&existing)?;
+    }
+    if let Some(versioned_file) = save_layout::container_dir(staged_title, logical_name).file_name()
+        && let Some(existing) = find_matching_child(staged_title, versioned_file)?
+    {
+        remove_staged_path(&existing)?;
+    }
+    Ok(())
+}
+
+fn preserve_active_non_sarc(active: &Path, staged: &Path) -> Result<()> {
+    if !plain_dir(active) {
+        return Ok(());
+    }
+    for top in fs::read_dir(active)? {
+        let top = top?;
+        let top_path = top.path();
+        let top_meta = top.metadata()?;
+        if linked(&top_meta) {
+            continue;
+        }
+        if top_meta.is_file() {
+            if let Some(existing) = find_matching_child(staged, &top.file_name())? {
+                remove_staged_path(&existing)?;
+            }
+            copy_plain_file(&top_path, &staged.join(top.file_name()))?;
+            continue;
+        }
+        if !top_meta.is_dir() {
+            continue;
+        }
+        let staged_profile = resolve_child_dir(staged, &top.file_name())?;
+        for sub in fs::read_dir(&top_path)? {
+            let sub = sub?;
+            let sub_path = sub.path();
+            let sub_meta = sub.metadata()?;
+            if linked(&sub_meta) {
+                continue;
+            }
+            if sub_meta.is_file() {
+                fs::create_dir_all(&staged_profile)?;
+                if let Some(existing) = find_matching_child(&staged_profile, &sub.file_name())? {
+                    remove_staged_path(&existing)?;
+                }
+                copy_plain_file(&sub_path, &staged_profile.join(sub.file_name()))?;
+                continue;
+            }
+            if !sub_meta.is_dir() {
+                continue;
+            }
+            let staged_title = resolve_child_dir(&staged_profile, &sub.file_name())?;
+            let mut non_sarc = Vec::new();
+            for item in fs::read_dir(&sub_path)? {
+                let item = item?;
+                if !is_sarc_container(&item.path()) {
+                    non_sarc.push(item);
+                }
+            }
+            if non_sarc.is_empty() {
+                continue;
+            }
+            for item in &non_sarc {
+                if let Some(existing) = find_matching_child(&staged_title, &item.file_name())? {
+                    remove_staged_path(&existing)?;
+                }
+                if let Some(logical) = logical_container_name(&item.path()) {
+                    remove_container_variants(&staged_title, &logical)?;
+                }
+            }
+            fs::create_dir_all(&staged_title)?;
+            for item in &non_sarc {
+                let target = staged_title.join(item.file_name());
+                copy_active_entry(&item.path(), &target).with_context(|| {
+                    format!(
+                        "Keeping current profile data {}",
+                        item.file_name().to_string_lossy()
+                    )
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
 // The original picker replaces a whole tree. The Saves page confirms a
 // slot-level preview and carries over live slots absent from the source.
 // Never merge version histories or use paths from the confirmation payload.
@@ -466,12 +690,20 @@ fn keep_other_slots(
     incoming: &Inventory,
     staged: &Path,
 ) -> Result<()> {
+    preserve_active_non_sarc(active, staged)?;
     for (slot, path) in &current.slots {
         if incoming.slots.contains_key(slot) {
             continue;
         }
-        let dest = staged.join(path.strip_prefix(active)?);
-        fs::create_dir_all(dest.parent().unwrap())?;
+        let staged_profile = resolve_child_dir(staged, std::ffi::OsStr::new(&slot.profile))?;
+        let staged_title = resolve_child_dir(&staged_profile, std::ffi::OsStr::new(&slot.title))?;
+        let folder_name = path.file_name().context("Missing save slot directory name")?;
+        if let Some(existing) = find_matching_child(&staged_title, folder_name)? {
+            remove_staged_path(&existing)?;
+        }
+        remove_container_variants(&staged_title, &slot.name)?;
+        fs::create_dir_all(&staged_title)?;
+        let dest = staged_title.join(folder_name);
         copy_tree(path, &dest).with_context(|| format!("Keeping current slot {}", slot.name))?;
     }
     validate_staged_saves(staged)?;
@@ -524,7 +756,7 @@ fn import(
     let backup = backup::install(&staged, &title, Reason::Import(name))?;
     let note = backup.as_ref().map_or_else(String::new, |b| {
         format!(
-            " Your previous VODKA saves were kept in {}.",
+            " Your previous BUHLO saves were kept in {}.",
             b.path.display()
         )
     });
@@ -1018,5 +1250,125 @@ mod tests {
         std::os::unix::fs::symlink(&source, source.join(TITLE).join("saves/loop")).unwrap();
         assert!(import_saves(&source, &current).is_err());
         assert_unchanged(&title);
+    }
+
+    #[test]
+    fn selective_import_preserves_active_player_and_non_sarc_entries_over_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let active = data.join(TITLE).join("saves");
+        let source = temp.path().join("source");
+        let incoming = source.join(TITLE).join("saves");
+
+        write_version(&active.join("profile/game"), "Player", "v2", &["active-player-settings"]);
+        write(&active.join("profile/game/profile_meta.dat"), b"active-meta");
+        write(&active.join("profile/game/SARC0002/save"), b"keep-slot-2");
+        write(&active.join("other_profile/game/Player/settings"), b"other-active-player");
+
+        // Source has its own older Player container and a legacy Player in another profile.
+        write(&incoming.join("profile/game/Player/settings"), b"source-old-player");
+        write(&incoming.join("profile/game/profile_meta.dat"), b"source-old-meta");
+        write(&incoming.join("profile/game/SARC0001/save"), b"imported-slot-1");
+
+        let plan = preview(&source, &data).unwrap();
+        assert!(plan.replaced_slots.is_empty());
+        import(&source, &data, Some(&plan), Some("Selective")).unwrap();
+
+        let player_dir = save_layout::container_dir(&active.join("profile/game"), "Player");
+        assert_eq!(
+            fs::read(player_dir.join("v2/0")).unwrap(),
+            b"active-player-settings"
+        );
+        assert!(
+            !active.join("profile/game/Player").exists(),
+            "source legacy Player must not remain alongside active versioned Player"
+        );
+        assert_eq!(
+            fs::read(active.join("profile/game/profile_meta.dat")).unwrap(),
+            b"active-meta"
+        );
+        assert_eq!(
+            fs::read(active.join("profile/game/SARC0001/save")).unwrap(),
+            b"imported-slot-1"
+        );
+        assert_eq!(
+            fs::read(active.join("profile/game/SARC0002/save")).unwrap(),
+            b"keep-slot-2"
+        );
+        assert_eq!(
+            fs::read(active.join("other_profile/game/Player/settings")).unwrap(),
+            b"other-active-player"
+        );
+    }
+
+    #[test]
+    fn selective_import_overwrites_uncommitted_or_empty_sarc_dir_in_source_without_already_exists() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let active = data.join(TITLE).join("saves");
+        let source = temp.path().join("source");
+        let incoming = source.join(TITLE).join("saves");
+
+        write_version(&active.join("profile/game"), "SARC0002", "v1", &["active-live-slot-2"]);
+        write(&active.join("profile/game/SARC0003/save"), b"active-legacy-slot-3");
+
+        // Source has live SARC0001, an uncommitted SARC0002~hash/v1.new dir, and an empty v2 SARC0003~hash dir.
+        write_version(&incoming.join("profile/game"), "SARC0001", "v1", &["imported-slot-1"]);
+        let uncommitted_sarc2 =
+            save_layout::container_dir(&incoming.join("profile/game"), "SARC0002").join("v1.new");
+        write(&uncommitted_sarc2.join("manifest"), b"uncommitted");
+        write_version(&incoming.join("profile/game"), "SARC0003", "v2", &[]);
+
+        let plan = preview(&source, &data).unwrap();
+        assert_eq!(plan.slots, 1);
+        assert!(plan.replaced_slots.is_empty());
+        import(&source, &data, Some(&plan), Some("Selective")).unwrap();
+
+        let sarc2 = save_layout::container_dir(&active.join("profile/game"), "SARC0002");
+        assert_eq!(fs::read(sarc2.join("v1/0")).unwrap(), b"active-live-slot-2");
+        assert!(!sarc2.join("v1.new").exists());
+        assert_eq!(
+            fs::read(active.join("profile/game/SARC0003/save")).unwrap(),
+            b"active-legacy-slot-3"
+        );
+        assert_eq!(current_saves(&data).unwrap().slots, 3);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn selective_import_matches_profile_and_title_case_insensitively_on_windows() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let active = data.join(TITLE).join("saves");
+        let source = temp.path().join("source");
+        let incoming = source.join(TITLE).join("saves");
+
+        write(&active.join("000900000000ABCD/Default/SARC0001/save"), b"old-slot-1");
+        write(&active.join("000900000000ABCD/Default/SARC0002/save"), b"kept-slot-2");
+        write(&active.join("000900000000ABCD/Default/Player/settings"), b"kept-player");
+
+        write(&incoming.join("000900000000abcd/default/SARC0001/save"), b"new-slot-1");
+
+        let plan = preview(&source, &data).unwrap();
+        assert_eq!(plan.replaced_slots.len(), 1);
+        assert_eq!(plan.replaced_slots[0].profile, "000900000000abcd");
+        assert_eq!(plan.replaced_slots[0].title, "default");
+        assert_eq!(plan.replaced_slots[0].name, "SARC0001");
+
+        import(&source, &data, Some(&plan), Some("CaseMismatch")).unwrap();
+
+        assert_eq!(current_saves(&data).unwrap().slots, 2);
+        assert_eq!(
+            fs::read(active.join("000900000000abcd/default/SARC0001/save")).unwrap(),
+            b"new-slot-1"
+        );
+        assert_eq!(
+            fs::read(active.join("000900000000abcd/default/SARC0002/save")).unwrap(),
+            b"kept-slot-2"
+        );
+        assert_eq!(
+            fs::read(active.join("000900000000abcd/default/Player/settings")).unwrap(),
+            b"kept-player"
+        );
     }
 }

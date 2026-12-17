@@ -80,16 +80,16 @@ def report_path(name, protected, kind):
         require(proof.read(path).get("kind") == kind, "output would replace unrelated data")
     return path
 
-TOOLS = {"vodka.exe", "vodka-launcher.exe"}
+TOOLS = {"buhlo.exe", "buhlo-launcher.exe"}
 STATIC = set("""LICENSE README.md CHANGELOG.md linux/README.md linux/run.sh linux/setup.sh
 linux/common.sh scripts/get-runtimes.ps1 licenses/D3D12MA-LICENSE.txt
 licenses/D3D12MA-NOTICES.txt licenses/VI-Ultrawide-CREDITS.txt""".split())
 SHADER = re.compile(r"shader-replace/[0-9a-f]{16}\.(?:compute|pixel|vertex|mesh)"
                     r"\.(?:dxil|views|interface|cbvs|srvs|tsrvs|tuavs)")
 OD = "shader-replace/nvidia-od/191ecaed66eea3b1.compute.dxil"
-ZIP = "vodka-win64.zip"
-SETUP = "VODKA-Setup.exe"
-OPTIONAL = "vodka-linux-x86_64.tar.gz"
+ZIP = "buhlo-win64.zip"
+SETUP = "BUHLO-Setup.exe"
+OPTIONAL = "buhlo-linux-x86_64.tar.gz"
 
 def prep_summary(text):
     require(re.search(r"\bmode=Full\b", text) and not re.search(
@@ -118,7 +118,7 @@ def sums(dist, release):
     return seen
 
 def build_id(data):
-    markers = set(re.findall(rb"VODKA-BUILD-ID:([0-9a-f]{12}-[0-9]{14});", data))
+    markers = set(re.findall(rb"BUHLO-BUILD-ID:([0-9a-f]{12}-[0-9]{14});", data))
     require(len(markers) == 1, "missing or conflicting build markers")
     marker = markers.pop().decode()
     datetime.datetime.strptime(marker[13:], "%Y%m%d%H%M%S")
@@ -137,7 +137,7 @@ def inspect_package(path, revision, version, release=False):
     require({n for n in names if not SHADER.fullmatch(n)} == STATIC | TOOLS | {OD}
             and OD.replace("nvidia-od/", "") in names, "package allowlist")
     if release:
-        proof.verify_package(pkg, path.parent / "vodka-win64")
+        proof.verify_package(pkg, path.parent / "buhlo-win64")
     return pkg
 '@
 Export-ModuleMember -Function Invoke-Proof

@@ -99,15 +99,15 @@ impl State {
             let view = crate::descriptor::view(handle)?;
             let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
             // SRV MostDetailedMip and UAV MipSlice are at different offsets.
-            let (resource, mip) = match (kind, view) {
-                (ResourceType::Srv, View::Shader(r, None))
-                | (ResourceType::Uav, View::Unordered(r, _, None)) => (r, 0),
-                (ResourceType::Srv, View::Shader(r, Some(d)))
+            let (resource, mip) = match (kind, view.as_view()) {
+                (ResourceType::Srv, &View::Shader(r, None))
+                | (ResourceType::Uav, &View::Unordered(r, _, None)) => (r, 0),
+                (ResourceType::Srv, &View::Shader(r, Some(d)))
                     if d[1] == D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32 =>
                 {
                     (r, d[4])
                 }
-                (ResourceType::Uav, View::Unordered(r, _, Some(d)))
+                (ResourceType::Uav, &View::Unordered(r, _, Some(d)))
                     if d[1] == D3D12_UAV_DIMENSION_TEXTURE2D.0 as u32 =>
                 {
                     (r, d[2])

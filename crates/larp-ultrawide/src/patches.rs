@@ -1099,6 +1099,107 @@ impl Gate {
 /// The gate of this process's patcher.
 pub(crate) static GATE: Gate = Gate::new();
 
+static PENDING_OPTIONS: std::sync::Mutex<Option<Options>> = std::sync::Mutex::new(None);
+
+pub(crate) fn store_pending(o: Options) {
+    *PENDING_OPTIONS.lock().unwrap_or_else(|e| e.into_inner()) = Some(o);
+}
+
+fn apply_options_to_image(base: usize, o: &Options, gate: &Gate) -> bool {
+    if gate.closed() {
+        eprintln!("uw: the host went on without the patches; none made");
+        return false;
+    }
+    let close_unpatched = || {
+        let _ = gate.settle();
+        false
+    };
+    if base == 0 || !peek(base, 2).is_some_and(|b| b == b"MZ") {
+        eprintln!("uw: game image not found in memory; no ultrawide patches");
+        return close_unpatched();
+    }
+    let read = |rva: usize, n: usize| -> Option<Vec<u8>> { peek(base.wrapping_add(rva), n) };
+    let Some(id) = image_id(&read).filter(|id| id.1 >= GAME_MIN_SIZE) else {
+        eprintln!("uw: game image not found in memory; no ultrawide patches");
+        return close_unpatched();
+    };
+    if !is_game_image(id, &read) || !version_ok(o, id) {
+        return close_unpatched();
+    }
+    let hud_at = if hud_k(o).is_some() && read(SETVP, 6) == Some(hex("56574883ec68")) {
+        let mem = alloc_near(base, &read, HUD_MEM);
+        if mem.is_none() {
+            eprintln!("uw: no memory near the game for the HUD scale");
+        }
+        mem.map(|m| m.wrapping_sub(base))
+    } else {
+        None
+    };
+    let pages_at = if !o.hosted && pool_px(o).is_some() && read(0x1d488b1, 5) == Some(hex("be602c0000")) {
+        let mem = alloc_near(base, &read, PAGES_MEM);
+        if mem.is_none() {
+            eprintln!("uw: no memory near the game for the page pool");
+        }
+        mem.map(|m| m.wrapping_sub(base))
+    } else {
+        None
+    };
+    let native = o.disable_upscaling != DisableUpscaling::Off
+        || full_render_scale(&read).is_some_and(|p| p.is_empty());
+    let mut extra = memory_only(o, hud_at, pages_at);
+    extra.extend(lighting(o, native, tiles::create_device as *const () as u64));
+    let extra_bad = differing(&extra, &read);
+    let list = patch_list(o, &read).map(|mut l| {
+        if extra_bad.is_empty() {
+            l.extend(extra);
+        } else {
+            eprintln!(
+                "uw: game code differs at {}; HUD scale, menu and page pool patches left out",
+                offsets(&extra_bad)
+            );
+        }
+        l
+    });
+    let list = match list {
+        Ok(list) => list,
+        Err(bad) => {
+            if !bad.is_empty() {
+                eprintln!("uw: game code differs at {}; no ultrawide patches", offsets(&bad));
+            }
+            return close_unpatched();
+        }
+    };
+    if o.disable_upscaling == DisableUpscaling::Full
+        && list.iter().any(|(at, _, _)| *at == 0x007e_9421 || *at == 0x028e_f69a)
+    {
+        eprintln!("uw: disable_upscaling = full: disabled active FSR_4K/upscaler patch in memory");
+    }
+    if !gate.begin() {
+        eprintln!("uw: the host went on without the patches; none made");
+        return false;
+    }
+    tiles::GAME.store(base, std::sync::atomic::Ordering::Relaxed);
+    for (at, _, new) in &list {
+        let (to, mut old) = (base.wrapping_add(*at), 0u32);
+        unsafe {
+            VirtualProtect(to as *mut c_void, new.len(), 0x40, &mut old);
+            std::ptr::copy_nonoverlapping(new.as_ptr(), to as *mut u8, new.len());
+            VirtualProtect(to as *mut c_void, new.len(), old, &mut old);
+        }
+    }
+    gate.finish();
+    eprintln!("uw: patched the game in memory at {base:#x} ({} patches)", list.len());
+    true
+}
+
+pub(crate) fn apply_to_image(base: usize) -> bool {
+    let pending = PENDING_OPTIONS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let Some(o) = pending else {
+        return false;
+    };
+    apply_options_to_image(base, &o, &GATE)
+}
+
 pub fn memory_patcher(o: Options) {
     let start = std::time::Instant::now();
     // VODKA: built into vodka.exe, whose own image is large enough to look like a candidate; skip it.
@@ -1453,6 +1554,53 @@ mod tests {
         assert_eq!(patches[1], (0x007e_9426, super::hex("909090"), super::hex("0f45c1")));
         assert_eq!(patches[2].0, 0x028e_f69a);
         assert_eq!(super::disable_fsr_4k(&read, false).len(), 4);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn apply_options_to_image_patches_synchronously_and_settles_gate() {
+        use std::ffi::c_void;
+        use crate::sys::VirtualAlloc;
+        use crate::options::Options;
+        unsafe extern "system" {
+            fn VirtualFree(a: *mut c_void, s: usize, ty: u32) -> i32;
+        }
+
+        let bad_gate = Gate::new();
+        let opts = Options { fov: Some(1.25), ..Default::default() };
+        assert!(!super::apply_options_to_image(0, &opts, &bad_gate));
+        assert!(bad_gate.closed());
+        assert!(!bad_gate.settle());
+
+        let span = super::BUILDS[0].1 as usize;
+        let base = unsafe { VirtualAlloc(std::ptr::null_mut(), span, 0x2000, 0x01) };
+        assert!(!base.is_null());
+        let base_addr = base as usize;
+        for page_rva in [0usize, super::FOV_HOOK & !0xfff, super::CAVE2 & !0xfff] {
+            let p = unsafe { VirtualAlloc((base_addr + page_rva) as *mut c_void, 0x1000, 0x1000, 0x04) };
+            assert!(!p.is_null());
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(b"MZ".as_ptr(), base_addr as *mut u8, 2);
+            ((base_addr + 0x3c) as *mut u32).write(0x80);
+            std::ptr::copy_nonoverlapping(b"PE\0\0".as_ptr(), (base_addr + 0x80) as *mut u8, 4);
+            ((base_addr + 0x88) as *mut u32).write(super::BUILDS[0].0);
+            ((base_addr + 0xd0) as *mut u32).write(super::BUILDS[0].1);
+            std::ptr::copy_nonoverlapping(
+                [0xc5u8, 0xf8, 0x2e, 0x3d, 0x10, 0x00, 0x00, 0x00].as_ptr(),
+                (base_addr + super::FOV_HOOK) as *mut u8,
+                8,
+            );
+            std::ptr::write_bytes((base_addr + super::CAVE2) as *mut u8, 0xcc, 32);
+        }
+
+        let gate = Gate::new();
+        assert!(super::apply_options_to_image(base_addr, &opts, &gate));
+        assert!(gate.settle());
+        assert_eq!(crate::tiles::GAME.load(std::sync::atomic::Ordering::Relaxed), base_addr);
+        assert_eq!(unsafe { *((base_addr + super::FOV_HOOK) as *const u8) }, 0xe9);
+
+        unsafe { VirtualFree(base, 0, 0x8000) };
     }
 }
 

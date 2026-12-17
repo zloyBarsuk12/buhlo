@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.8.0 - БУХЛО (BUHLO) initial release: 22 bug & crash fixes, 9 RAM/VRAM leak fixes, and 7 performance modernizations
+
+**БУХЛО (`BUHLO` v0.8.0, by zloyBarsuk12)** is a hardened, modernized Windows x64 / Linux fork of `skuza-oss/vodka` v0.7.7 (`larp`), unifying the rebranded runtime (`buhlo.exe`), desktop launcher (`buhlo-launcher.exe` / `buhlo-launcher`), release packages (`buhlo-win64.zip`, `BUHLO-Setup.exe`, `buhlo-linux-x86_64.tar.gz`), and 13 locale catalogs while seamlessly migrating existing `vodka.exe` / `larp.exe` and `vodka-portable.txt` installations.
+
+### Rebranding & release integrity
+- Rebrand core runtime, Tauri desktop launcher (`БУХЛО`, `io.github.zloybarsuk12.buhlo`), build ID stamps (`BUHLO-BUILD-ID:` with legacy `VODKA-BUILD-ID:` read compatibility), NSIS installer (`BUHLO-Setup.exe`), Linux packager (`buhlo-linux-x86_64.tar.gz`), and all 13 localization catalogs (`БУХЛО` in Russian, `BUHLO` across the remaining 12 locales).
+- Point the self-updater and rollback verifier exclusively to `zloyBarsuk12/buhlo` GitHub releases (`BUHLO-Launcher/0.8.0`) so update checks and rollbacks never fall back to upstream `vodka` hosts.
+- Automatically detect and migrate existing `vodka.exe`, `larp.exe`, and `vodka-portable.txt` setups without losing user profiles, shader caches, or saves.
+
+### 22 bug & crash fixes (runtime, launcher, saves, and scripts)
+- **Selective save import safety (`save_import.rs`):** Preserve active non-`SARC` profile containers (including `Player` settings and global profile state) during selective slot imports instead of overwriting them from the import source, remove pre-existing uncommitted/empty `SARC*` staging directories to prevent `AlreadyExists` crashes, and normalize `Slot` profile/title matching case-insensitively on Windows NTFS.
+- **Authenticode runtime verification (`scripts/get-runtimes.ps1`):** Validate signer simple names via `X509NameType::SimpleName` so AMD certificates (`Advanced Micro Devices, Inc.`), NVIDIA, Intel, and Microsoft pass verification cleanly while still rejecting untrusted or prefix-spoofed certificates.
+- **Multi-drive Windows pagefile preservation (`platform/windows/checks.rs`):** Inspect existing `PagingFiles` `REG_MULTI_SZ` entries before applying the System Managed pagefile fix so custom pagefiles on secondary drives (`D:`, `E:`, `\??\` paths, or paths with spaces) are converted in place to `0 0` rather than wiped in favor of `C:\pagefile.sys`.
+- **Exclusive lock handle isolation & path opening (`platform/windows/lease.rs`, `desktop.rs`):** Mark installation/session lock handles non-inheritable and serialize temporary inheritable runner lease windows across `CreateProcessW` under a global spawn lock so concurrent probes never leak `share_mode(0)` handles into child processes; switch Windows folder/file opening from `explorer.exe` to Win32 `ShellExecuteW` so paths containing `,` or `=` open reliably.
+- **Launcher settings & input hardening (`controls.ts`, `pages/settings.ts`):** Fix `perf_alerts` segmented `Auto` value (`'default'` instead of `'auto'`) to match `crates/larp-game`, clamp out-of-range numeric launch overrides (`mipBias`, `dstorageCacheGb`, `streamBudget`, `cardBudget`, `keptMipsMb`), and roll back in-memory `state.config.launch` mutations if `saveConfig()` fails.
+- **Core HLE, GPU, DStorage & loader crash fixes:** Resolve 15 additional critical/high/medium runtime bugs across DirectStorage archive decompression, D3D12 barrier/descriptor edge cases, GameInput/audio thread synchronization, and PE loader exception handling.
+
+### 9 RAM & VRAM memory leak fixes
+- Eliminate 9 system-RAM and D3D12 VRAM retention leaks across retired ray-tracing acceleration structures, transient descriptor/upload staging allocations, DirectStorage inflate scratch buffers, Streamline/upscaler feature teardown, and orphaned command-list resources during long open-world sessions.
+
+### 7 performance modernizations + Ryzen 7 7800X3D & RTX 5080 tuning
+- Upgrade 7 hot-path subsystems across CPU command-list translation, flat `SUB_JOURNALS` + hot-block `VirtualProtect` VEH cooldown in `watch.rs`, default async D3D12 command-list close worker, earlier UAV VRAM residency promotion, wider GPU compute texture detiling, and `/O2` builds for `libdeflate` and `D3D12MA`.
+- **NVIDIA Blackwell RTX 5080 (16 GB GDDR7, PCIe 5.0 x16 ReBAR):** Keep `D3D12_HEAP_TYPE_GPU_UPLOAD` dynamic upload/feed slabs active on 16+ GiB Blackwell adapters down to a 2.5 GiB VRAM safety reserve (instead of requiring 12 GiB remaining free VRAM), alongside Blackwell `-Od` tiled-shadow support, prebuilt RT BLAS compaction, and DLSS 4 Multi Frame Generation (2×/3×/4×).
+- **AMD Ryzen 7 7800X3D (Zen 4, 96 MB 3D V-Cache, AVX-512):** Add runtime-dispatched 512-bit `AVX-512BW` (`_mm512_cmpeq_epi8_mask`) 64-byte per-frame snapshot diffing in `shadow.rs`, 512-bit `AVX-512F` (`__m512d` / `__m512`) XMA2 FFT & window overlap kernels in `xma.rs`, automatic 3D V-Cache (`L3 >= 64 MiB`) detection in `placement.rs` boosting DirectStorage `inflate_cache` working set (+256 MiB), `BUHLO-CPU:znver4;` launcher CPU verification, and a dedicated `-C target-cpu=znver4` Fat-LTO release archive (`buhlo-7800x3d-rtx5080-win64.zip`).
+
 ## 0.7.7 - Shareable profiles, Photo Mode PNGs and GPU-specific shader caching
 
 **Upgrade from v0.7.6.** Keep the cache and allow one shader translation pass, pipeline preparation and a startup manifest refresh. VSH5 translations use new keys. Compatible driver PSO blobs remain reusable. With matching verified GPU profiles, future releases can keep unchanged shader outputs warm. Water replacements, pixel discard cleanup and Radeon translation changes can require new pipelines.

@@ -154,6 +154,7 @@ pub use host::{
     require_gameplay_device, set_frame_threads, window_input,
 };
 pub use hostmem::title_wc_heap;
+pub use pipeline::register_widened_shader_lookup;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,

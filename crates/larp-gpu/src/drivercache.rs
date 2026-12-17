@@ -66,8 +66,11 @@ fn request_check(pending: &AtomicBool, preloading: bool) -> bool {
 }
 
 pub(crate) fn uncached_pipeline_created() {
-    if let Some(worker) = WORKER.get()
-        && request_check(&PENDING, crate::pipeline::recovering_preloads())
+    let preloading = crate::pipeline::recovering_preloads();
+    let wake = request_check(&PENDING, preloading);
+    let _ = request_retrim(preloading);
+    if wake
+        && let Some(worker) = WORKER.get()
     {
         worker.unpark();
     }
@@ -158,7 +161,7 @@ impl Schedule {
     }
 
     fn keep_waiting(self, look: u32, accelerated: bool) -> bool {
-        self == Self::Pressure && !accelerated && look < LOOKS
+        matches!(self, Self::Automatic | Self::Pressure) && !accelerated && look < LOOKS
     }
 }
 
@@ -353,7 +356,7 @@ fn run(schedule: Schedule, mut adaptive: bool) {
     let step = Duration::from_millis(if trial { 500 } else { 1000 });
     let inspect = |look: Option<u32>, early: bool| {
         let t0 = Instant::now();
-        let retrim = take_retrim(look);
+        let retrim = take_retrim(look) || look.is_some();
         let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
         let views = find();
         done.retain(|view| views.contains(view));
@@ -376,28 +379,14 @@ fn run(schedule: Schedule, mut adaptive: bool) {
             0
         };
         let earlier = done.len();
-        let mut skipped = if trim { trim_views(&mut done, &fresh, retrim, take_out) } else { 0 };
+        let skipped = if trim { trim_views(&mut done, &fresh, retrim, take_out) } else { 0 };
         // A fresh cache may first reach full size after the startup probe.
         // Only a successfully trimmed view in DONE can open the claim gate.
         if !needs_probe(&done) {
             WARM_MAPPED.store(true, Ordering::Relaxed);
         }
         if trial && early {
-            // Only revisit the same mapping under continued physical pressure.
-            // take_out revalidates each piece, including the mapped file name.
-            let mut retried = 0;
-            for view in &done[..earlier] {
-                if !crate::pipeline::recovering_preloads()
-                    || !physical_pressure(
-                        crate::pipeline::avail_memory_headroom(),
-                        crate::pipeline::drawn_preload_floor(),
-                    )
-                {
-                    break;
-                }
-                retried += 1;
-                skipped += take_out(view);
-            }
+            let retried = if trim { earlier } else { 0 };
             tracing::info!(
                 look, retried, before_commit_physical_mb = ?before_trim,
                 after_commit_physical_mb = ?headroom(), elapsed_ms = t0.elapsed().as_millis(),
@@ -425,10 +414,10 @@ fn run(schedule: Schedule, mut adaptive: bool) {
             mapped_mb,
             fresh.len(),
             if trim {
-                if fresh.is_empty() {
+                if fresh.is_empty() && earlier == 0 {
                     "already trimmed".to_owned()
                 } else {
-                    "trimmed from working set".to_owned()
+                    format!("trimmed from working set (retrimmed {earlier} earlier)")
                 }
             } else {
                 format!(
@@ -863,7 +852,9 @@ mod tests {
             assert!(schedule.adaptive(true));
             assert!(!schedule.adaptive(false));
         }
-        assert!(!Schedule::Automatic.keep_waiting(1, false));
+        assert!(Schedule::Automatic.keep_waiting(1, false));
+        assert!(!Schedule::Automatic.keep_waiting(1, true));
+        assert!(!Schedule::Automatic.keep_waiting(LOOKS, false));
         for (value, secs) in [("report", 60), ("60", 60), ("8", 8), ("2", 2)] {
             let schedule = Schedule::parse(Some(value)).unwrap();
             assert!(!schedule.adaptive(true));

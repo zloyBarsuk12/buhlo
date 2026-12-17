@@ -512,25 +512,27 @@ extern "system" fn tiling(
         if let Some(n) = count.as_mut() {
             let slices = if tail { l.slices.min(2) } else { l.slices };
             let wanted = (standard * slices).saturating_sub(first).min(*n);
-            for i in 0..wanted {
-                let (slice, mip) = ((first + i) / standard, (first + i) % standard);
-                let m = &l.mips[mip as usize];
-                let entry = if tail && slice > 0 {
-                    SubresourceTiling {
-                        width: 0,
-                        height: 0,
-                        depth: 0,
-                        start: 0,
-                    }
-                } else {
-                    SubresourceTiling {
-                        width: m.pitch / l.block[0],
-                        height: (m.rows / l.block[1]) as u16,
-                        depth: 1,
-                        start: ((u64::from(slice) * l.slice_size + m.offset) / TILE) as u32,
-                    }
-                };
-                out.add(i as usize).write(entry);
+            if !out.is_null() {
+                for i in 0..wanted {
+                    let (slice, mip) = ((first + i) / standard, (first + i) % standard);
+                    let m = &l.mips[mip as usize];
+                    let entry = if tail && slice > 0 {
+                        SubresourceTiling {
+                            width: 0,
+                            height: 0,
+                            depth: 0,
+                            start: 0,
+                        }
+                    } else {
+                        SubresourceTiling {
+                            width: m.pitch / l.block[0],
+                            height: (m.rows / l.block[1]) as u16,
+                            depth: 1,
+                            start: ((u64::from(slice) * l.slice_size + m.offset) / TILE) as u32,
+                        }
+                    };
+                    out.add(i as usize).write(entry);
+                }
             }
             *n = wanted;
         }
@@ -657,6 +659,49 @@ mod tests {
             assert_eq!(copy_from(this, read.as_mut_ptr(), 0, i, 0, tiled.as_ptr(), row, pitch), S_OK);
             assert!(read == data, "volume mip {i} changed");
         }
+        assert_eq!(release(this), 0);
+    }
+
+    #[test]
+    fn tiling_tolerates_null_subresource_output_with_non_null_tile_count() {
+        let desc = ResourceDesc {
+            dimension: 3, // D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            alignment: 0,
+            width: 512,
+            height: 512,
+            depth_or_array: 1,
+            mips: 4,
+            format: 28,
+            samples: 1,
+            quality: 0,
+            layout: SWIZZLED | Swizzle::SW_64KB_S.0,
+            flags: 0,
+        };
+        let mut this = std::ptr::null_mut();
+        assert_eq!(XGCreateTextureComputer(&desc, &mut this), S_OK);
+        let mut num_tiles_for_entire_resource = 0u32;
+        let mut packed = PackedMips {
+            standard: 0,
+            packed: 0,
+            tiles: 0,
+            start: 0,
+        };
+        let mut shape = [0u32; 3];
+        let mut requested = 4u32;
+        assert_eq!(
+            tiling(
+                this,
+                &mut num_tiles_for_entire_resource,
+                &mut packed,
+                &mut shape,
+                &mut requested,
+                0,
+                std::ptr::null_mut(),
+            ),
+            S_OK
+        );
+        assert!(num_tiles_for_entire_resource > 0);
+        assert!(requested > 0);
         assert_eq!(release(this), 0);
     }
 }

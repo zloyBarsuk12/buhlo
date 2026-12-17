@@ -583,7 +583,7 @@ pub(crate) struct Token {
 /// unordered access.
 fn texture_of(view: &View) -> Option<(usize, bool)> {
     let placed = crate::descriptor::host::placed_texture(view);
-    let view = placed.as_ref().unwrap_or(view);
+    let view = placed.as_deref().unwrap_or(view);
     let texture = |r: &usize| crate::resource::buffer_bytes(*r as This).is_none();
     match view {
         View::Shader(r, _) if texture(r) => Some((*r, false)),

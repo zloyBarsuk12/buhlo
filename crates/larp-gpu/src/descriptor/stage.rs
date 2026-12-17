@@ -1629,16 +1629,16 @@ pub(crate) enum Got {
     /// A staged view.
     Staged(Taken),
     /// A view to make at a single slot of the list's (no staging slot).
-    Direct(View),
+    Direct(super::PinnedView),
     /// A view the host refused: a null view of its kind at a single slot.
-    Refused(View),
+    Refused(super::PinnedView),
     /// No upload available for this bind. Leave the record uncached for retry.
     Unavailable,
     /// No view: the null slot.
     Gone,
     /// A view the list makes itself: a constant buffer view (its memory is
     /// the draw's own), or a sampler.
-    Other(View),
+    Other(super::PinnedView),
 }
 
 /// The entry of a table's list for record `r` (no constant buffer view:
@@ -1811,7 +1811,7 @@ fn table_answer(e: &Entry, kept: *const Kept) -> Got {
 
 /// A contended maker keeps exclusive publication rights. This list uses
 /// its own slot, just as when there is no free staging slot.
-fn busy_entry(view: Option<View>) -> Got {
+fn busy_entry(view: Option<super::PinnedView>) -> Got {
     count(N::EntryBusy);
     match view {
         Some(view) if is_other(&view) => Got::Other(view),
@@ -2020,10 +2020,10 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
         // its set's until the set goes).
         let view = view_at(i, generation)?;
         let range = range(&view).filter(|r| within(&m.heap, r.0, r.1))?;
-        if !matches!(&view, View::Placed(_, resource, _) if resource[0] == BUFFER) {
+        if !matches!(view.as_view(), View::Placed(_, resource, _) if resource[0] == BUFFER) {
             return None;
         }
-        Some(match m.frame(heap, view, range) {
+        Some(match m.frame(heap, view.clone_view(), range) {
             Ok((framed, _)) => {
                 count(N::FallbackMade);
                 let taken = Taken::framed(Arc::as_ptr(&framed), Found::Fallback, true);
@@ -2129,7 +2129,7 @@ fn staged_upload<T>(
 /// Makes `view`'s host view in a staging slot, as a kept view of record
 /// words `key`; what the list's entry is instead if it cannot. The mip
 /// stamp is needed only until publication, so keep it out of Kept.
-fn make_kept(view: View, key: u64) -> Result<(Arc<Kept>, u64), Got> {
+fn make_kept(view: super::PinnedView, key: u64) -> Result<(Arc<Kept>, u64), Got> {
     let Some(heap) = heap() else {
         count(N::Direct);
         return Err(Got::Direct(view));
@@ -2152,8 +2152,8 @@ fn make_kept(view: View, key: u64) -> Result<(Arc<Kept>, u64), Got> {
         Some((handle, _)) if crate::mips::is_handle(handle) => mip_version(handle).load(SeqCst),
         _ => 0,
     };
-    let placed = matches!(view, View::Placed(..));
-    let buffer = range.is_some() && !matches!(&view, View::Placed(false, resource, _) if resource[0] != BUFFER);
+    let placed = matches!(view.as_view(), View::Placed(..));
+    let buffer = range.is_some() && !matches!(view.as_view(), View::Placed(false, resource, _) if resource[0] != BUFFER);
     // With the bytes its raw view begins early by, for the slot's entry in
     // the heap's table of shifts, and for buffer views the already-resolved
     // host copy (avoids a duplicate `shadow::found` table lookup).
@@ -2219,9 +2219,11 @@ fn make_kept(view: View, key: u64) -> Result<(Arc<Kept>, u64), Got> {
         why: crate::nullviews::last(),
     };
     let is_texture = super::host::is_texture_view(&view);
+    let raw_view = view.clone_view();
+    drop(view);
     let kept = Arc::new(Kept {
         staged,
-        view,
+        view: raw_view,
         is_texture,
         key,
         range,
@@ -2391,7 +2393,7 @@ impl Mine {
     fn frame(&mut self, heap: &Heap, view: View, range: (u64, u64)) -> Result<(Arc<Framed>, u32), Got> {
         let Some(slot) = self.slot(heap) else {
             count(N::Direct);
-            return Err(Got::Direct(view));
+            return Err(Got::Direct(super::PinnedView::unpinned(view)));
         };
         // Before the making: a change it does not see comes after.
         let stamp = SEQ.load(SeqCst);
@@ -2404,7 +2406,7 @@ impl Mine {
         let Some((resource, shift, resolved)) = staged_upload(slot, made, |slot| self.slots.push(slot))? else {
             self.slots.push(slot);
             count(N::Refused + refused_kind(&view));
-            return Err(Got::Refused(view));
+            return Err(Got::Refused(super::PinnedView::unpinned(view)));
         };
         super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
         #[cfg(feature = "diagnostics")]
@@ -3160,7 +3162,7 @@ mod tests {
         assert!(e.view.load(Acquire).is_null());
         assert_eq!(e.key.load(Acquire), key);
         assert_eq!(moved(), before);
-        assert!(matches!(busy_entry(Some(View::Constant(1, 2))), Got::Other(_)));
+        assert!(matches!(busy_entry(Some(crate::descriptor::PinnedView::unpinned(View::Constant(1, 2)))), Got::Other(_)));
     }
 
     #[test]
@@ -3256,7 +3258,7 @@ mod tests {
         assert!(view_at(i, generation).is_none());
         assert_eq!(TABLE.entry(i).unwrap().generation.load(Acquire), newer);
         assert!(matches!(take_kept(i, generation), Got::Gone));
-        assert!(matches!(take_kept(i, newer), Got::Direct(View::Shader(89, None))));
+        assert!(matches!(take_kept(i, newer), Got::Direct(v) if v == View::Shader(89, None)));
     }
 
     #[test]
@@ -3545,7 +3547,7 @@ mod tests {
         ] {
             // #910: by Live::end only the staged host resource can be trusted.
             // With neither a title object nor a dimension, null_for always writes 2D.
-            let (mut kept, _) = make_kept(View::Unordered(0, 0, None), 0).ok().unwrap();
+            let (mut kept, _) = make_kept(crate::descriptor::PinnedView::unpinned(View::Unordered(0, 0, None)), 0).ok().unwrap();
             let Staged { slot, index, .. } = kept.staged;
             let at = target(heap, slot).visible.ptr;
             assert_eq!(

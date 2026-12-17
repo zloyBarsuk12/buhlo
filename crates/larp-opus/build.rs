@@ -87,6 +87,9 @@ fn main() {
             .arg("--version")
             .output()
             .is_ok_and(|o| o.status.success());
+    if x86 {
+        add_cpu_probe(&mut common);
+    }
     if release && x86 && msvc {
         add_decoder_dispatch(&mut common, &mut avx2);
     }
@@ -201,9 +204,13 @@ void clt_mdct_backward_c(ARGS) {
     )
     .unwrap();
     avx2.push(transform);
+}
 
-    // The upstream probe checks AVX2 and FMA but omits OSXSAVE and
-    // XCR0. Downgrade to SSE4.1 when the OS cannot preserve YMM state.
+/// The upstream probe checks AVX2 and FMA in CPUID but omits OSXSAVE and XCR0.
+/// Always compile this guard on x86_64 (all profiles and toolchains) so builds
+/// never fault with `#UD` when the OS disables YMM state preservation.
+fn add_cpu_probe(common: &mut Vec<PathBuf>) {
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let probe = out.join("cpu_probe.c");
     std::fs::write(
         &probe,
@@ -211,12 +218,24 @@ void clt_mdct_backward_c(ARGS) {
 #define opus_select_arch larp_cpu_arch
 #include "celt/x86/x86cpu.c"
 #undef opus_select_arch
+
+static unsigned int larp_xcr0_low(void) {
+#if defined(_MSC_VER)
+    return (unsigned int)_xgetbv(0);
+#else
+    unsigned int eax = 0, edx = 0;
+    __asm__ __volatile__(".byte 0x0f, 0x01, 0xd0" : "=a"(eax), "=d"(edx) : "c"(0));
+    (void)edx;
+    return eax;
+#endif
+}
+
 int opus_select_arch(void) {
     int arch = larp_cpu_arch();
     if (arch == 4) {
-        int regs[4];
-        __cpuid(regs, 1);
-        if (!(regs[2] & (1 << 27)) || (_xgetbv(0) & 6) != 6)
+        unsigned int regs[4] = {0, 0, 0, 0};
+        cpuid(regs, 1);
+        if (!(regs[2] & (1u << 27)) || (larp_xcr0_low() & 6u) != 6u)
             return 3;
     }
     return arch;

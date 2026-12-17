@@ -25,9 +25,10 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::cell::UnsafeCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
 use super::apu::workers::{Pool, Workers};
@@ -70,7 +71,7 @@ pub struct Status {
 }
 
 pub struct Stream {
-    dsp: *mut Dsp,
+    dsp: Arc<Dsp>,
     frames: u32,
     channels: u32,
     status: Box<UnsafeCell<Status>>,
@@ -833,6 +834,9 @@ pub struct Command {
     reserved: u64,
 }
 
+static DSPS: LazyLock<Mutex<HashMap<usize, Arc<Dsp>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 pub extern "system" fn XDspConnectWithMaximumStreamLimit(
     base: *mut c_void,
     base_length: u32,
@@ -859,12 +863,16 @@ pub extern "system" fn XDspConnectWithMaximumStreamLimit(
         max_channels,
         "audio DSP: connected"
     );
-    let dsp = Box::new(Dsp {
+    let dsp = Arc::new(Dsp {
         max_streams,
         active: Mutex::new(0),
     });
+    let handle = Arc::as_ptr(&dsp) as *mut Dsp;
+    DSPS.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(handle as usize, dsp);
     // SAFETY: checked non-null.
-    unsafe { out.write(Box::into_raw(dsp)) };
+    unsafe { out.write(handle) };
     S_OK
 }
 
@@ -872,13 +880,17 @@ pub extern "system" fn XDspDisconnect(dsp: *mut Dsp) -> HRESULT {
     if dsp.is_null() {
         return E_INVALIDARG;
     }
-    // SAFETY: made by `XDspConnectWithMaximumStreamLimit`; disconnected once.
-    let active = *unsafe { &*dsp }.active.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(dsp) = DSPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(dsp as usize))
+    else {
+        return E_INVALIDARG;
+    };
+    let active = *dsp.active.lock().unwrap_or_else(|e| e.into_inner());
     if active != 0 {
         tracing::warn!(active, "audio DSP: disconnected with streams still active; keeping connection alive for them");
-        return S_OK;
     }
-    drop(unsafe { Box::from_raw(dsp) });
     S_OK
 }
 
@@ -919,9 +931,15 @@ pub extern "system" fn XDspActivate(
         channels,
         "audio DSP stream: activated"
     );
+    let Some(dsp) = DSPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(dsp as usize))
+        .cloned()
+    else {
+        return E_INVALIDARG;
+    };
     {
-        // SAFETY: a connection from `XDspConnectWithMaximumStreamLimit`.
-        let dsp = unsafe { &*dsp };
         let mut active = dsp.active.lock().unwrap_or_else(|e| e.into_inner());
         if *active >= dsp.max_streams {
             return E_OUTOFMEMORY;
@@ -972,9 +990,7 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     unsafe { &(*stream).blocks }.drain();
     // SAFETY: made by `XDspActivate`; deactivated once.
     let stream = unsafe { Box::from_raw(stream) };
-    // SAFETY: the connection outlives its streams.
-    let dsp = unsafe { &*stream.dsp };
-    *dsp.active.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+    *stream.dsp.active.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
     S_OK
 }
 
@@ -1137,10 +1153,19 @@ fn full_stream_parks_until_one_completion_and_drains_after_the_last() {
 #[cfg(test)]
 #[test]
 fn in_place_convolution_silences_only_invalid_samples_across_blocks() {
-    let mut dsp = Dsp {
-        max_streams: 1,
-        active: Mutex::new(0),
-    };
+    let mut backing = vec![0u8; 0x1_0000];
+    let mut dsp = std::ptr::null_mut();
+    assert_eq!(
+        XDspConnectWithMaximumStreamLimit(
+            backing.as_mut_ptr().cast(),
+            backing.len() as u32,
+            1,
+            1,
+            1,
+            &mut dsp,
+        ),
+        S_OK
+    );
     let mut ir = vec![0.0; 4 * conv::BLOCK];
     ir[0] = 0.75;
     ir[2 * conv::BLOCK] = -0.25;
@@ -1156,7 +1181,7 @@ fn in_place_convolution_silences_only_invalid_samples_across_blocks() {
     let mut status = std::ptr::null();
     let mut stream = std::ptr::null_mut();
     assert_eq!(
-        XDspActivate(&mut dsp, &desc, &mut status, &mut stream),
+        XDspActivate(dsp, &desc, &mut status, &mut stream),
         S_OK
     );
     // Tests submit synchronously. Check the damaged block, its reverb tail
@@ -1188,6 +1213,72 @@ fn in_place_convolution_silences_only_invalid_samples_across_blocks() {
         assert_eq!(samples.iter().any(|&x| x != 0.0), block < 2);
     }
     assert_eq!(XDspDeactivate(stream), S_OK);
+    assert_eq!(XDspDisconnect(dsp), S_OK);
+}
+
+#[cfg(test)]
+#[test]
+fn disconnect_while_stream_is_active_keeps_dsp_alive_until_deactivate_without_leaking() {
+    let mut backing = vec![0u8; 0x1_0000];
+    let mut dsp = std::ptr::null_mut();
+    assert_eq!(
+        XDspConnectWithMaximumStreamLimit(
+            backing.as_mut_ptr().cast(),
+            backing.len() as u32,
+            1,
+            2,
+            1,
+            &mut dsp,
+        ),
+        S_OK
+    );
+    let weak = {
+        let map = DSPS.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::downgrade(map.get(&(dsp as usize)).expect("connected dsp in DSPS"))
+    };
+    let mut ir = vec![0.0; 2 * conv::BLOCK];
+    ir[0] = 0.5;
+    let desc = StreamDesc {
+        kind: CONVOLUTION,
+        options: 0,
+        frames: conv::BLOCK as u32,
+        channels: 1,
+        ir_floats: ir.len() as u32,
+        ir: ir.as_ptr(),
+    };
+    let mut status = std::ptr::null();
+    let mut stream = std::ptr::null_mut();
+    assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+    assert_eq!(weak.strong_count(), 2);
+
+    // Disconnect before processing or deactivating the active stream.
+    assert_eq!(XDspDisconnect(dsp), S_OK);
+    assert_eq!(XDspDisconnect(dsp), E_INVALIDARG);
+    let mut extra_status = std::ptr::null();
+    let mut extra_stream = std::ptr::null_mut();
+    assert_eq!(
+        XDspActivate(dsp, &desc, &mut extra_status, &mut extra_stream),
+        E_INVALIDARG
+    );
+    assert_eq!(weak.strong_count(), 1);
+
+    // Active stream must still process safely after disconnect.
+    let input = [1.0f32; conv::BLOCK];
+    let mut output = [0.0f32; conv::BLOCK];
+    let cmd = Command {
+        gains: [1.0, 1.0],
+        input: input.as_ptr(),
+        output: output.as_mut_ptr(),
+        reserved: 0,
+    };
+    let mut ticket = 0u32;
+    assert_eq!(XDspSubmitCommand(stream, &cmd, &mut ticket), S_OK);
+    assert_eq!(ticket, 1);
+    assert!(output.iter().all(|&v| (v - 0.5).abs() < 1e-5));
+
+    // Deactivating the last stream drops the final Arc<Dsp> with no leak or UAF.
+    assert_eq!(XDspDeactivate(stream), S_OK);
+    assert!(weak.upgrade().is_none());
 }
 
 pub(crate) fn module() -> HleModule {

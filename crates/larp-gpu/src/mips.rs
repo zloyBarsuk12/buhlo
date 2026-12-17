@@ -2080,7 +2080,7 @@ fn detile(
     let mut cpu_parts = Vec::new();
     for (level, slice, sub, f, rows, row_bytes, n) in parts {
         let source = (|| {
-            if !gpu || cpu || hashes { return None; }
+            if !gpu || (cpu && level == 0) || hashes { return None; }
             let m = &layout.mips[(level - shift) as usize];
             if rows != m.height || row_bytes != u64::from(m.width) * u64::from(layout.desc.element_bytes)
                 || f.Footprint.Depth != 1
@@ -3137,11 +3137,14 @@ impl Landing {
 
 /// A loaded handle's upload memory, kept until its upload is on the queue.
 struct Unsent {
-    /// Keeps the memory mapped.
-    _buffer: ID3D12Resource,
+    /// Keeps any CPU-detiled upload memory mapped.
+    _buffer: Option<ID3D12Resource>,
     /// The mapping's start: the footprints' offsets are from there.
     base: *const u8,
     copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+    /// Subresources detiled via `detile_gpu` (`(sub, level, slice, raw_upload, raw_at, raw_len)`),
+    /// allowing rare pre-submission `level_image` reads to detile on demand from `raw_upload`.
+    gpu_tiled: Vec<(u32, u32, u32, ID3D12Resource, u64, usize)>,
 }
 // SAFETY: the mapping of a live upload buffer the card only reads; bytes are
 // immutable after detile and only read while the handles' lock keeps `_buffer`
@@ -3184,7 +3187,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let row_prefix = (prefix_len != 0).then(|| Arc::from(&bytes[..prefix_len]));
     let mut record = loaded_record(l, key, row_prefix);
     let mut job = None;
-    let mut upload = None;
+    let mut uploads = Vec::new();
     if let (Some(shape), Some(hosted)) = (&shape, &hosted)
         && !bytes.is_empty()
     {
@@ -3206,7 +3209,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             });
         } else {
             add(FALLBACK, 1);
-            (upload, loading.readback) = loaded_detile(texture, shape, hosted, bytes);
+            (uploads, loading.readback) = loaded_detile(texture, shape, hosted, bytes);
         }
     } else {
         premise(PLACE, || {
@@ -3216,7 +3219,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             )
         });
     }
-    let (handle, job) = with_mips(|m| insert_loaded(m, record, job, upload));
+    let (handle, job) = with_mips(|m| insert_loaded_ops(m, record, job, uploads));
     if handle != HANDLE {
         if let Some(job) = job {
             match send_loaded_detile(job) {
@@ -3268,7 +3271,12 @@ fn loaded_record(l: &Loaded, key: [u32; 14], row_prefix: Option<Arc<[u8]>>) -> R
     }
 }
 
+#[cfg(test)]
 fn insert_loaded(m: &mut Mips, r: Record, detile: Option<LoadedDetile>, upload: Option<Op>) -> (u64, Option<Arc<LoadedJob>>) {
+    insert_loaded_ops(m, r, detile, upload.into_iter().collect())
+}
+
+fn insert_loaded_ops(m: &mut Mips, r: Record, detile: Option<LoadedDetile>, uploads: Vec<Op>) -> (u64, Option<Arc<LoadedJob>>) {
     let handle = insert(m, r);
     let Ok(r) = record(m, handle) else { return (handle, None) };
     let Some((_, shape, hosted)) = &r.shown else { return (handle, None) };
@@ -3276,11 +3284,11 @@ fn insert_loaded(m: &mut Mips, r: Record, detile: Option<LoadedDetile>, upload: 
         let job = LoadedJob::register(handle, detile);
         crate::texevents::handle_shows(handle, r.key, 0, shape.clone(), hosted.clone());
         return (handle, Some(job));
-    } else if let Some(upload) = upload {
+    } else if !uploads.is_empty() {
         // The entry and the inline detile's ops publish together.
         let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
         crate::texevents::handle_shows(handle, r.key, 0, shape.clone(), hosted.clone());
-        queued.ops.push(upload);
+        queued.ops.extend(uploads);
         queued.show(handle, hosted.clone(), true);
     } else {
         failed_loaded(handle, r);
@@ -3307,7 +3315,7 @@ impl Snapshot {
     fn reserve(bytes: &[u8]) -> Option<Self> {
         let cap = staged_cap();
         STAGED
-            .fetch_update(Relaxed, Relaxed, |used| used.checked_add(bytes.len()).filter(|&next| next <= cap))
+            .try_update(Relaxed, Relaxed, |used| used.checked_add(bytes.len()).filter(|&next| next <= cap))
             .ok()?;
         let mut snapshot = Vec::new();
         if snapshot.try_reserve_exact(bytes.len()).is_err() {
@@ -3454,19 +3462,24 @@ fn run_loaded_detile(handle: u64, job: LoadedDetile) {
         if with_mips_read(|m| m.is_some_and(|m| record_ref(m, handle).is_ok())) {
             #[cfg(test)]
             if let Some(detile) = job.detile {
-                return publish_loaded_detile(handle, &job, detile(&job), Readback::Unavailable);
+                return publish_loaded_detile_ops(handle, &job, detile(&job).into_iter().collect(), Readback::Unavailable);
             }
-            let (upload, readback) = loaded_detile(job.texture, &job.shape, &job.hosted, &job.snapshot.0);
-            publish_loaded_detile(handle, &job, upload, readback);
+            let (uploads, readback) = loaded_detile(job.texture, &job.shape, &job.hosted, &job.snapshot.0);
+            publish_loaded_detile_ops(handle, &job, uploads, readback);
         }
     }));
     if finished.is_err() {
         tracing::warn!(handle, "mips: loaded texture detiling panicked");
-        publish_loaded_detile(handle, &job, None, Readback::Unavailable);
+        publish_loaded_detile_ops(handle, &job, Vec::new(), Readback::Unavailable);
     }
 }
 
+#[cfg(test)]
 fn publish_loaded_detile(handle: u64, job: &LoadedDetile, upload: Option<Op>, readback: Readback<Hosted, Unsent>) {
+    publish_loaded_detile_ops(handle, job, upload.into_iter().collect(), readback);
+}
+
+fn publish_loaded_detile_ops(handle: u64, job: &LoadedDetile, uploads: Vec<Op>, readback: Readback<Hosted, Unsent>) {
     with_mips(|m| {
         if let Ok(r) = record(m, handle)
             && let Some(loading) = r.loaded.as_mut()
@@ -3476,9 +3489,9 @@ fn publish_loaded_detile(handle: u64, job: &LoadedDetile, upload: Option<Op>, re
         {
             loading.readback = readback;
             loading.landing = None;
-            if let Some(upload) = upload {
+            if !uploads.is_empty() {
                 let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
-                queued.ops.push(upload);
+                queued.ops.extend(uploads);
                 queued.show(handle, job.hosted.clone(), true);
             } else {
                 failed_loaded(handle, r);
@@ -3494,10 +3507,10 @@ fn failed_loaded(handle: u64, r: &mut Record) {
     crate::texevents::handle_released(handle);
 }
 
-fn loaded_detile(texture: usize, shape: &Arc<Shape>, hosted: &Arc<Hosted>, bytes: &[u8]) -> (Option<Op>, Readback<Hosted, Unsent>) {
+fn loaded_detile(texture: usize, shape: &Arc<Shape>, hosted: &Arc<Hosted>, bytes: &[u8]) -> (Vec<Op>, Readback<Hosted, Unsent>) {
     let layout = shape.layout();
     let mips = layout.desc.mips;
-    let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false, false);
+    let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false, true);
     let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
     let missing = ((mips * slices) as usize).saturating_sub(d.done.len());
     if d.misplaced || missing > 0 {
@@ -3509,14 +3522,42 @@ fn loaded_detile(texture: usize, shape: &Arc<Shape>, hosted: &Arc<Hosted>, bytes
             )
         });
     }
-    let readback = if let Some(Op::Upload { buffer, copies, .. }) = &d.upload {
+    let mut all_copies = Vec::with_capacity(d.done.len());
+    let mut gpu_tiled = Vec::with_capacity(d.gpu.len());
+    let (mips_grid, _) = subresource_grid(hosted.desc());
+    let (base_level, _) = shape.levels();
+    for op in &d.gpu {
+        if let Op::GpuUpload { subresource: sub, prepared, .. } = op {
+            all_copies.push((*sub, prepared.footprint));
+            let slice = *sub / mips_grid;
+            let level = (*sub % mips_grid) + base_level;
+            let (start, end) = place(layout, level, slice);
+            let raw_len = usize::try_from(end.saturating_sub(start)).unwrap_or(0);
+            gpu_tiled.push((*sub, level, slice, prepared.raw.clone(), prepared.raw_at, raw_len));
+        }
+    }
+    let cpu_buf = if let Some(Op::Upload { buffer, copies, .. }) = &d.upload {
+        all_copies.extend_from_slice(copies);
+        Some((buffer.clone(), copies.clone()))
+    } else {
+        None
+    };
+    let readback = if !all_copies.is_empty() {
         made_ahead(hosted);
-        let upload = Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() };
-        Readback::from_upload(upload, copies, hosted.desc())
+        let (buf, copies) = match cpu_buf {
+            Some((b, c)) => (Some(b), c),
+            None => (None, Vec::new()),
+        };
+        let upload = Unsent { _buffer: buf, base: d.base, copies, gpu_tiled };
+        Readback::from_upload(upload, &all_copies, hosted.desc())
     } else {
         Readback::Unavailable
     };
-    (d.upload, readback)
+    let mut ops = d.gpu;
+    if let Some(up) = d.upload {
+        ops.push(up);
+    }
+    (ops, readback)
 }
 
 /// Whether `handle` is a loaded handle that lives.
@@ -3860,19 +3901,54 @@ fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String>
         });
         match l.readback.for_parts(&plan.parts).map_err(missing)? {
             Readback::Upload(u, _) => {
-                // Each piece where the detiling put it.
-                let mut at = Vec::with_capacity(plan.parts.len());
+                // Each piece where CPU detiling put it, or on-demand detiled from
+                // the live raw tiled upload buffer if `detile_gpu` prepared it.
+                let slice_bytes = (plan.rows as usize) * (plan.row_bytes as usize);
+                let mut out = Vec::with_capacity(slice_bytes * plan.parts.len());
                 for &(sub, _) in &plan.parts {
-                    let Some(&(_, f)) = u.copies.iter().find(|c| c.0 == sub) else {
+                    if let Some(&(_, f)) = u.copies.iter().find(|c| c.0 == sub) {
+                        // SAFETY: the upload memory's mapping holds each footprint.
+                        let part = unsafe { tight(u.base, &[(sub, f)], plan.rows, plan.row_bytes) };
+                        out.extend_from_slice(&part);
+                    } else if let Some(&(_, lvl, slc, ref raw, raw_at, raw_len)) =
+                        u.gpu_tiled.iter().find(|g| g.0 == sub)
+                    {
+                        let mut ptr = std::ptr::null_mut();
+                        // SAFETY: `raw` is a live upload buffer held under `MIPS`.
+                        if unsafe { raw.Map(0, None, Some(&mut ptr)) }.is_err() || ptr.is_null() {
+                            return Err(missing(sub));
+                        }
+                        // SAFETY: `raw_at..raw_at + raw_len` was populated by `detile_gpu::prepare`.
+                        let tiled_slice = unsafe {
+                            std::slice::from_raw_parts(ptr.cast::<u8>().add(raw_at as usize), raw_len)
+                        };
+                        let mut single = shape.layout().clone();
+                        single.slices = 1;
+                        single.slice_size = raw_len as u64;
+                        single.size = raw_len as u64;
+                        for mip_entry in &mut single.mips {
+                            mip_entry.offset = 0;
+                        }
+                        let start_len = out.len();
+                        out.resize(start_len + slice_bytes, 0);
+                        let ok = single
+                            .detile(tiled_slice, lvl, 0, &mut out[start_len..], plan.row_bytes as usize, slice_bytes)
+                            .is_ok();
+                        let _ = slc;
+                        // SAFETY: paired with `Map` above; no writes performed.
+                        unsafe {
+                            let empty = windows::Win32::Graphics::Direct3D12::D3D12_RANGE::default();
+                            raw.Unmap(0, Some(&empty));
+                        }
+                        if !ok {
+                            return Err(missing(sub));
+                        }
+                    } else {
                         return Err(missing(sub));
-                    };
-                    at.push((sub, f));
+                    }
                 }
-                // SAFETY: the upload memory's mapping holds each footprint
-                // (the buffer is kept under the lock held here).
-                let bytes = unsafe { tight(u.base, &at, plan.rows, plan.row_bytes) };
                 add(IMAGES_UPLOAD, 1);
-                Ok(Got::Image(plan.image(bytes)))
+                Ok(Got::Image(plan.image(out)))
             }
             // The replacement has identical footprints. The source is the
             // one whose copy is already on the graphics queue.
@@ -4568,7 +4644,7 @@ mod loaded_tests {
 
     fn queued_upload() -> (u64, Arc<Hosted>) {
         let (mut r, _, hosted) = fixture();
-        let upload = Unsent { _buffer: buffer(), base: std::ptr::null(), copies: Vec::new() };
+        let upload = Unsent { _buffer: Some(buffer()), base: std::ptr::null(), copies: Vec::new(), gpu_tiled: Vec::new() };
         r.loaded.as_mut().unwrap().readback = Readback::Upload(upload, None);
         let op = Op::Upload { into: hosted.clone(), buffer: buffer(), copies: Vec::new() };
         let (handle, _) = with_mips(|m| insert_loaded(m, r, None, Some(op)));

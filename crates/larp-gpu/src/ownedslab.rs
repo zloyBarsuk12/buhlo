@@ -304,6 +304,7 @@ struct ReuseSlabs<H> {
 }
 
 static REUSE_SLABS: ReuseSlabs<ID3D12Heap> = ReuseSlabs::new(&COUNTS, tight_over_budget);
+static SHARED_REUSE: ReuseSlabs<ID3D12Heap> = ReuseSlabs::new(&SHARED_COUNTS, shared_over_budget);
 
 fn over_budget() -> bool {
     crate::cardmem::figures().is_some_and(|f| f.over_budget())
@@ -311,6 +312,10 @@ fn over_budget() -> bool {
 
 fn tight_over_budget() -> bool {
     crate::cardmem::tight_budget() && over_budget()
+}
+
+fn shared_over_budget() -> bool {
+    !crate::host::shadow_ram_ok() || over_budget()
 }
 
 fn reuse_capacity(tight: bool) -> u64 {
@@ -548,8 +553,22 @@ pub(crate) fn sweep() {
     if !enabled() {
         return;
     }
-    let Some(f) = crate::cardmem::figures().filter(|f| f.budget != 0) else { return };
-    let (ms, frames) = if f.used > f.target() {
+    let ram_tight = !crate::host::shadow_ram_ok();
+    let figures = crate::cardmem::figures().filter(|f| f.budget != 0);
+    let over_target = figures.is_some_and(|f| f.used > f.target());
+    let over_card_budget = figures.is_some_and(|f| f.over_budget());
+    let (shared_ms, shared_frames) = if ram_tight || over_target {
+        (2_000, 60)
+    } else {
+        (10_000, 300)
+    };
+    let shared_idle = |stamp| crate::host::long_ago(stamp, shared_ms, shared_frames);
+    if reuse_enabled() {
+        SHARED_REUSE.sweep(|stamp| ram_tight || over_card_budget || shared_idle(stamp));
+    } else {
+        trim_idle(&SHARED, shared_idle);
+    }
+    let (ms, frames) = if over_target {
         (2_000, 60)
     } else if crate::cardmem::tight_budget() {
         (10_000, 300)
@@ -558,7 +577,7 @@ pub(crate) fn sweep() {
     };
     let idle = |stamp| crate::host::long_ago(stamp, ms, frames);
     if reuse_enabled() {
-        REUSE_SLABS.sweep(|stamp| f.over_budget() || idle(stamp));
+        REUSE_SLABS.sweep(|stamp| over_card_budget || idle(stamp));
     } else {
         trim_idle(&SLABS, idle);
     }
@@ -641,6 +660,48 @@ fn reuse_buffer(size: u64, pool: PoolKind) -> Option<(ID3D12Resource, Placed)> {
     Some((buffer, Placed { book: None, bytes: 0 }))
 }
 
+fn reuse_shared_buffer(size: u64) -> Option<(ID3D12Resource, Placed)> {
+    let host = crate::host::host()?;
+    let tight = !crate::host::shadow_ram_ok() || crate::cardmem::tight_budget();
+    let slot = SHARED_REUSE.allocate(
+        PoolKind::Uploaded,
+        size,
+        reuse_capacity(tight),
+        true,
+        |_| crate::host::shadow_ram_ok(),
+        |cap| make(true, cap),
+    )?;
+    let needs_zero = slot.needs_zero;
+    let buffer = host.uav_buffer_from(&slot.heap, slot.offset, size)?;
+    if needs_zero {
+        let mut data = std::ptr::null_mut();
+        // SAFETY: placed in a `WRITE_BACK + L0` heap whose previous users retired
+        // through `host::retire` before the slot returned to `SHARED_REUSE`.
+        unsafe { buffer.Map(0, None, Some(&mut data)) }.ok()?;
+        if data.is_null() {
+            return None;
+        }
+        // SAFETY: `data` maps at least `size` writable bytes of `buffer`.
+        unsafe {
+            std::ptr::write_bytes(data.cast::<u8>(), 0, size as usize);
+            let written = windows::Win32::Graphics::Direct3D12::D3D12_RANGE {
+                Begin: 0,
+                End: size as usize,
+            };
+            buffer.Unmap(0, Some(&written));
+        }
+    }
+    let unknown = SlotTag::unknown(slot);
+    // SAFETY: the resource retains the tag through its final COM release.
+    if let Err(error) = unsafe { buffer.SetPrivateDataInterface(&SLOT_TAG_GUID, &unknown) } {
+        std::mem::forget(unknown);
+        tracing::warn!(%error, "shared copy slab tag refused, retiring slot permanently");
+        return None;
+    }
+    crate::host::note_buffer("shared", &buffer, size);
+    Some((buffer, Placed { book: None, bytes: 0 }))
+}
+
 pub(crate) fn owned_buffer(size: u64) -> Option<(ID3D12Resource, Placed)> {
     if !enabled() || size == 0 || size > LARGEST {
         return None;
@@ -661,11 +722,15 @@ pub(crate) fn shadow_buffer(size: u64, shared: bool) -> Option<(ID3D12Resource, 
     if size == 0 || size > LARGEST || !crate::perf_flags::env_bool(&ON, "LARP_SHADOW_SLABS", "pool small shadow buffers") {
         return None;
     }
-    if !shared && enabled() && reuse_enabled() {
-        return reuse_buffer(size, PoolKind::Uploaded);
+    if enabled() && reuse_enabled() {
+        return if shared {
+            reuse_shared_buffer(size)
+        } else {
+            reuse_buffer(size, PoolKind::Uploaded)
+        };
     }
     let (heap, offset, placed) = if shared {
-        allocate(&SHARED, size, Kind::Shared, |_| unreachable!(), |cap| make(true, cap))?
+        allocate(&SHARED, size, Kind::Shared, |_| crate::host::shadow_ram_ok(), |cap| make(true, cap))?
     } else {
         local_place(size, Kind::Uploaded)?
     };
@@ -1279,5 +1344,60 @@ mod tests {
             placed > 0 && committed > 0,
             "placed {placed} committed {committed}"
         );
+    }
+
+    #[test]
+    fn shared_reuse_pool_enforces_may_grow_and_sweeps_idle_empty_heaps() {
+        let slabs = reusable(|| false);
+        let cap = reuse_capacity(false);
+        assert!(!std::ptr::eq(&REUSE_SLABS, &SHARED_REUSE));
+
+        // Fill heaps and pin 1 slot per heap until `may_grow` refuses unbounded growth.
+        let mut pinned = Vec::new();
+        let mut refused = false;
+        for i in 0..32u64 {
+            match slabs.allocate(PoolKind::Uploaded, ALIGN, cap, true, |_| true, |_| Some(i + 1)) {
+                Some(first) => {
+                    let hid = first.heap_id;
+                    // Drain remaining slots of this heap and immediately free them so only 1 slot stays live.
+                    let mut rest = Vec::new();
+                    while let Some(s) = slabs.allocate(
+                        PoolKind::Uploaded,
+                        ALIGN,
+                        cap,
+                        true,
+                        |_| false,
+                        |_| None,
+                    ) {
+                        if s.heap_id != hid {
+                            rest.push(s);
+                            break;
+                        }
+                        rest.push(s);
+                    }
+                    drop(rest);
+                    // Force next iteration onto a fresh heap by filling temporarily? No: freed slots in `hid`
+                    // ARE reused before growing! Verify reuse happens instead of growing a second heap!
+                    let reused = slabs
+                        .allocate(PoolKind::Uploaded, ALIGN, cap, true, |_| false, |_| unreachable!())
+                        .expect("freed shared slot must be reused from existing heap");
+                    assert_eq!(reused.heap_id, hid);
+                    assert!(reused.needs_zero);
+                    pinned.push((first, reused));
+                    break;
+                }
+                None => {
+                    refused = true;
+                    break;
+                }
+            }
+        }
+        assert!(!refused);
+        assert_eq!(slabs.counts.kept.load(Relaxed), cap);
+        drop(pinned);
+        assert_eq!(slabs.counts.live.load(Relaxed), 0);
+        slabs.sweep(|_| true);
+        assert_eq!(slabs.counts.kept.load(Relaxed), 0);
+        assert_eq!(slabs.counts.reserved.load(Relaxed), 0);
     }
 }

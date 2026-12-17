@@ -3,6 +3,7 @@
 //! bit 30 (flags bit 14, which the title neither sets nor tests): entries with x < 256 stay exactly as they were, so a
 //! program not recognised here behaves as it did before. The one program writing the list and the ones reading it are
 //! found by their instructions and rewritten as the title hands them to the device.
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -243,15 +244,55 @@ unsafe fn widened(code: usize, len: usize) -> Option<Vec<u8>> {
     Some(new)
 }
 
+thread_local! {
+    /// Active `(widened_ptr, widened_len, orig_ptr, orig_len)` stack on this thread.
+    static WIDENED: RefCell<Vec<(usize, usize, usize, usize)>> = const { RefCell::new(Vec::new()) };
+}
+
+struct WidenedGuard;
+
+impl Drop for WidenedGuard {
+    fn drop(&mut self) {
+        WIDENED.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
+
+fn push_widened(widened_ptr: usize, widened_len: usize, orig_ptr: usize, orig_len: usize) -> WidenedGuard {
+    WIDENED.with(|stack| {
+        stack.borrow_mut().push((widened_ptr, widened_len, orig_ptr, orig_len));
+    });
+    WidenedGuard
+}
+
+/// Returns the original `(ptr, len)` of an active widened compute shader container on this thread.
+pub fn original_for_widened(ptr: *const u8, len: usize) -> Option<(*const u8, usize)> {
+    if ptr.is_null() || len == 0 {
+        return None;
+    }
+    let key = (ptr as usize, len);
+    WIDENED.with(|stack| {
+        stack
+            .borrow()
+            .iter()
+            .rev()
+            .find(|&&(w_ptr, w_len, _, _)| (w_ptr, w_len) == key)
+            .map(|&(_, _, o_ptr, o_len)| (o_ptr as *const u8, o_len))
+    })
+}
+
 /// D3D12_COMPUTE_PIPELINE_STATE_DESC as words: root signature, bytecode pointer, bytecode length, ...
 unsafe fn with_desc(desc: *const [usize; 7], call: impl FnOnce(*const [usize; 7]) -> i32) -> i32 {
     if desc.is_null() {
         return call(desc);
     }
     let mut copy = unsafe { desc.read() };
-    match unsafe { widened(copy[1], copy[2]) } {
+    let (orig_ptr, orig_len) = (copy[1], copy[2]);
+    match unsafe { widened(orig_ptr, orig_len) } {
         Some(new) => {
             (copy[1], copy[2]) = (new.as_ptr() as usize, new.len());
+            let _guard = push_widened(copy[1], copy[2], orig_ptr, orig_len);
             call(&copy)
         }
         None => call(desc),
@@ -268,31 +309,86 @@ unsafe extern "system" fn compute_x(this: usize, desc: *const [usize; 7], n: u32
     unsafe { with_desc(desc, |d| f(this, d, n, ext, iid, out)) }
 }
 
-/// A stream is (size, subobjects); each is a u32 type and its data, 8-byte aligned. Compute is type 6.
-unsafe extern "system" fn stream(this: usize, desc: *const [usize; 2], iid: usize, out: usize) -> i32 {
-    let f: CreateStream = unsafe { std::mem::transmute(ORIGINAL.get().unwrap()[2]) };
-    let Some(&[size, data]) = (unsafe { desc.as_ref() }) else { return unsafe { f(this, desc, iid, out) } };
-    if data != 0 {
-        let mut copy = unsafe { std::slice::from_raw_parts(data as *const u64, size / 8) }.to_vec();
-        let mut at = 0;
-        while at < copy.len() {
-            // words of a subobject of each type a compute pipeline has
-            at += match copy[at] as u32 {
-                0 => 2,
-                6 => {
-                    let Some(&[code, len]) = copy.get(at + 1..at + 3) else { break };
-                    let Some(new) = (unsafe { widened(code as usize, len as usize) }) else { break };
-                    (copy[at + 1], copy[at + 2]) = (new.as_ptr() as u64, new.len() as u64);
-                    let changed = [size, copy.as_ptr() as usize];
-                    return unsafe { f(this, &changed, iid, out) };
-                }
-                9 | 13 | 14 | 16 | 18 | 20 => 1,
-                12 | 19 => 3,
-                _ => break,
+/// Unpadded byte size (`type_and_padding + sizeof(Inner)`) of a 64-bit D3D12
+/// pipeline state stream subobject (`D3D12_PIPELINE_STATE_SUBOBJECT_TYPE` 0..=30,
+/// covering both Xbox and PC numbering). Each subsequent subobject starts at
+/// `(at + unpadded).next_multiple_of(size_of::<usize>())`.
+fn subobject_unpadded_size(kind: u32) -> Option<usize> {
+    let ptr = size_of::<usize>();
+    match kind {
+        0 => Some(ptr + ptr),                           // ROOT_SIGNATURE (*mut ID3D12RootSignature)
+        1..=6 | 23..=25 => Some(ptr + 2 * ptr),         // VS..CS + Xbox/PC AS, MS (D3D12_SHADER_BYTECODE)
+        7 => Some(ptr + 4 * ptr),                       // STREAM_OUTPUT (D3D12_STREAM_OUTPUT_DESC)
+        8 => Some(4 + 328),                             // BLEND (D3D12_BLEND_DESC)
+        9 | 13 | 14 | 16 | 18 | 20 | 30 => Some(4 + 4), // SAMPLE_MASK, IB_STRIP_CUT, TOPOLOGY, DSV_FORMAT, NODE_MASK, FLAGS
+        10 | 28 => Some(4 + 40),                        // RASTERIZER, RASTERIZER2
+        11 => Some(4 + 52),                             // DEPTH_STENCIL
+        12 | 19 | 29 => Some(ptr + 2 * ptr),            // INPUT_LAYOUT, CACHED_PSO, SERIALIZED_ROOT_SIGNATURE
+        15 => Some(4 + 36),                             // RENDER_TARGET_FORMATS
+        17 => Some(4 + 8),                              // SAMPLE_DESC (DXGI_SAMPLE_DESC)
+        21 => Some(4 + 56),                             // DEPTH_STENCIL1
+        22 => Some(ptr + 3 * ptr),                      // VIEW_INSTANCING
+        26 => Some(4 + 60),                             // DEPTH_STENCIL2
+        27 => Some(4 + 44),                             // RASTERIZER1
+        _ => None,
+    }
+}
+
+unsafe fn with_stream(
+    desc: *const [usize; 2],
+    widen_fn: impl FnOnce(usize, usize) -> Option<Vec<u8>>,
+    call: impl FnOnce(*const [usize; 2]) -> i32,
+) -> i32 {
+    let Some(&[size, data]) = (unsafe { desc.as_ref() }) else {
+        return call(desc);
+    };
+    if data != 0 && size >= 4 {
+        let raw = unsafe { std::slice::from_raw_parts(data as *const u8, size) };
+        // Keep an 8-byte-aligned backing allocation for D3D12 while preserving exact `size` bytes.
+        let mut aligned = vec![0u64; size.div_ceil(8)];
+        let copy = unsafe { std::slice::from_raw_parts_mut(aligned.as_mut_ptr().cast::<u8>(), size) };
+        copy.copy_from_slice(raw);
+        let align = size_of::<usize>();
+        let mut at = 0usize;
+        while at + 4 <= copy.len() {
+            let kind = unsafe { copy.as_ptr().add(at).cast::<u32>().read_unaligned() };
+            let Some(unpadded) = subobject_unpadded_size(kind) else {
+                break;
             };
+            if at + unpadded > copy.len() {
+                break;
+            }
+            if kind == 6 {
+                let orig_ptr = unsafe { copy.as_ptr().add(at + align).cast::<usize>().read_unaligned() };
+                let orig_len = unsafe { copy.as_ptr().add(at + 2 * align).cast::<usize>().read_unaligned() };
+                let Some(new) = widen_fn(orig_ptr, orig_len) else {
+                    break;
+                };
+                let (new_ptr, new_len) = (new.as_ptr() as usize, new.len());
+                unsafe {
+                    copy.as_mut_ptr().add(at + align).cast::<usize>().write_unaligned(new_ptr);
+                    copy.as_mut_ptr().add(at + 2 * align).cast::<usize>().write_unaligned(new_len);
+                }
+                let changed = [copy.len(), copy.as_ptr() as usize];
+                let _guard = push_widened(new_ptr, new_len, orig_ptr, orig_len);
+                return call(&changed);
+            }
+            at = (at + unpadded).next_multiple_of(align);
         }
     }
-    unsafe { f(this, desc, iid, out) }
+    call(desc)
+}
+
+/// A stream is (size, subobjects); each is a u32 type and its data, pointer-aligned. Compute is type 6.
+unsafe extern "system" fn stream(this: usize, desc: *const [usize; 2], iid: usize, out: usize) -> i32 {
+    let f: CreateStream = unsafe { std::mem::transmute(ORIGINAL.get().unwrap()[2]) };
+    unsafe {
+        with_stream(
+            desc,
+            |code, len| widened(code, len),
+            |d| f(this, d, iid, out),
+        )
+    }
 }
 
 /// Stands in for the game's D3D12XboxCreateDevice: creates the device, then takes over its compute pipeline methods.
@@ -432,5 +528,128 @@ mod tests {
         let want: Vec<u8> = patch_code(&reader()).unwrap().iter().flat_map(|w| w.to_le_bytes()).collect();
         assert_eq!(back[16 + 0x80..], want[..]);
         assert_eq!(widen(&new[..20]), None, "cut short: left alone");
+    }
+
+    fn sample_dxbc() -> Vec<u8> {
+        let code: Vec<u8> = reader().iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut raw = vec![0u8; 16 + 0x80];
+        raw[..4].copy_from_slice(b"FSSM");
+        raw[16 + COMPUTE_SLOT..][..8].copy_from_slice(&0x68u64.to_le_bytes());
+        raw[16 + 0x68..][..8].copy_from_slice(&0x80u64.to_le_bytes());
+        raw[16 + 0x70..][..8].copy_from_slice(&(code.len() as u64).to_le_bytes());
+        raw.extend(&code);
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6);
+        let mut data = vec![0u8; XDAT + 24];
+        data[XDAT..XDAT + 4].copy_from_slice(b"XDAT");
+        put(&mut data, XDAT + 4, 1);
+        put(&mut data, XDAT + 12, KIND_NATIVE);
+        put(&mut data, XDAT + 16, XDAT + 24);
+        data.extend(b"XBCH");
+        data.extend(3u32.to_le_bytes());
+        data.extend((packed.len() as u64).to_le_bytes());
+        data.extend((raw.len() as u64).to_le_bytes());
+        data.extend(&packed);
+        let mut dxbc = vec![0u8; 36];
+        dxbc[..4].copy_from_slice(b"DXBC");
+        put(&mut dxbc, 28, 1);
+        let at = dxbc.len();
+        put(&mut dxbc, 32, at);
+        dxbc.extend(b"DXIL");
+        dxbc.extend((data.len() as u32).to_le_bytes());
+        dxbc.extend(data);
+        dxbc
+    }
+
+    #[test]
+    fn stream_handles_4_byte_alignment_trailing_subobjects_and_widened_lookup() {
+        let orig = sample_dxbc();
+        let mut stream_bytes = Vec::new();
+        // Subobject 0: ROOT_SIGNATURE (16 bytes)
+        stream_bytes.extend(0u32.to_le_bytes());
+        stream_bytes.extend(0u32.to_le_bytes());
+        stream_bytes.extend(0x1234_5678_9abc_def0usize.to_le_bytes());
+        // Subobject 17: SAMPLE_DESC (12 bytes + 4 bytes pad to next pointer-aligned subobject = 16 bytes)
+        stream_bytes.extend(17u32.to_le_bytes());
+        stream_bytes.extend(1u32.to_le_bytes());
+        stream_bytes.extend(0u32.to_le_bytes());
+        stream_bytes.extend(0u32.to_le_bytes());
+        // Subobject 6: CS (24 bytes)
+        let cs_offset = stream_bytes.len();
+        stream_bytes.extend(6u32.to_le_bytes());
+        stream_bytes.extend(0u32.to_le_bytes());
+        stream_bytes.extend((orig.as_ptr() as usize).to_le_bytes());
+        stream_bytes.extend(orig.len().to_le_bytes());
+        // Subobject 20: FLAGS (4-byte u32 payload = 8 bytes)
+        stream_bytes.extend(20u32.to_le_bytes());
+        stream_bytes.extend(0xdead_beefu32.to_le_bytes());
+        // Trailing Subobject 17: SAMPLE_DESC without trailing 4-byte padding (12 bytes -> total length % 8 == 4!)
+        stream_bytes.extend(17u32.to_le_bytes());
+        stream_bytes.extend(4u32.to_le_bytes());
+        stream_bytes.extend(0xcafe_babeu32.to_le_bytes());
+        assert_eq!(stream_bytes.len() % 8, 4);
+
+        // Place the stream at a guaranteed 4-byte-aligned (non-8-byte-aligned) address.
+        let mut backing = vec![0u64; (stream_bytes.len() + 12).div_ceil(8)];
+        let unaligned_ptr = unsafe { backing.as_mut_ptr().cast::<u8>().add(4) };
+        assert_eq!(unaligned_ptr as usize % 8, 4);
+        unsafe {
+            std::ptr::copy_nonoverlapping(stream_bytes.as_ptr(), unaligned_ptr, stream_bytes.len());
+        }
+        let desc = [stream_bytes.len(), unaligned_ptr as usize];
+        let mut called = false;
+        let hr = unsafe {
+            with_stream(
+                &desc,
+                |code, len| widened(code, len),
+                |changed| {
+                    called = true;
+                    let &[new_size, new_data] = &*changed;
+                    assert_eq!(new_size, stream_bytes.len());
+                    assert_eq!(new_data % align_of::<usize>(), 0);
+                    let out_bytes = std::slice::from_raw_parts(new_data as *const u8, new_size);
+                    // Trailing 4-byte field (`0xcafe_babe`) must not be truncated!
+                    assert_eq!(
+                        &out_bytes[new_size - 4..],
+                        &0xcafe_babeu32.to_le_bytes()
+                    );
+                    assert_eq!(
+                        &out_bytes[cs_offset + 24..cs_offset + 32],
+                        &[20u32.to_le_bytes(), 0xdead_beefu32.to_le_bytes()].concat()[..]
+                    );
+                    let w_ptr = out_bytes.as_ptr().add(cs_offset + 8).cast::<usize>().read_unaligned();
+                    let w_len = out_bytes.as_ptr().add(cs_offset + 16).cast::<usize>().read_unaligned();
+                    assert_ne!(w_ptr, orig.as_ptr() as usize);
+                    assert_eq!(
+                        original_for_widened(w_ptr as *const u8, w_len),
+                        Some((orig.as_ptr(), orig.len()))
+                    );
+                    0
+                },
+            )
+        };
+        assert_eq!(hr, 0);
+        assert!(called);
+        assert_eq!(original_for_widened(orig.as_ptr(), orig.len()), None);
+    }
+
+    #[test]
+    fn with_desc_registers_and_cleans_up_widened_lookup_even_on_unwind() {
+        let orig = sample_dxbc();
+        let desc = [0usize, orig.as_ptr() as usize, orig.len(), 0, 0, 0, 0];
+        let mut seen_widened = (std::ptr::null::<u8>(), 0usize);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            with_desc(&desc, |changed| {
+                let copy = &*changed;
+                seen_widened = (copy[1] as *const u8, copy[2]);
+                assert_eq!(
+                    original_for_widened(seen_widened.0, seen_widened.1),
+                    Some((orig.as_ptr(), orig.len()))
+                );
+                panic!("unwind through with_desc");
+            })
+        }));
+        assert!(panicked.is_err());
+        assert!(!seen_widened.0.is_null());
+        assert_eq!(original_for_widened(seen_widened.0, seen_widened.1), None);
     }
 }

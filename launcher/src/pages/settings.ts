@@ -69,6 +69,8 @@ function refreshSettingsViewPreservingFocus(): void {
 }
 
 function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | null): void {
+  const previous = state.config.launch[key]
+  const previousProfile = state.config.activeProfile
   Object.assign(state.config.launch, { [key]: value })
   const field = launchFields.find(f => f.key === key)
   const label = key === 'resolution' ? t('Resolution') : t(field?.label ?? key)
@@ -76,17 +78,46 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
   const valStr = choice ? launchChoiceLabel(choice[1])
     : typeof value === 'boolean' ? (value ? t('On') : t('Off'))
     : value == null ? t('Default') : formatChoiceLabel(String(value))
-  void saveConfig(`${label}: ${valStr}`).catch(() => undefined)
+  const flashText = `${label}: ${valStr}`
+  void (async () => {
+    try {
+      await saveConfig(flashText, undefined, async () => {
+        setLaunchOptionValue(key, value)
+      })
+    } catch {
+      if (state.config.launch[key] === value) {
+        Object.assign(state.config.launch, { [key]: previous })
+        if (
+          previousProfile === 'Default' &&
+          state.config.activeProfile !== 'Default' &&
+          !state.config.profiles?.[state.config.activeProfile]
+        ) {
+          state.config.activeProfile = 'Default'
+          views.refreshProfileControls?.()
+        }
+        refreshSettingsViewPreservingFocus()
+      }
+    }
+  })()
   refreshSettingsViewPreservingFocus()
 }
 
 function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: keyof LaunchOptions): void {
-  if (!target.reportValidity()) return
   const field = launchFields.find(f => f.key === key)
+  if (target instanceof HTMLInputElement && target.type === 'number' && target.value !== '') {
+    const raw = target.valueAsNumber
+    if (Number.isFinite(raw) && (field?.control !== 'integer' || Number.isSafeInteger(raw))) {
+      let clamped = raw
+      if (field?.min !== undefined && clamped < field.min) clamped = field.min
+      if (field?.max !== undefined && clamped > field.max) clamped = field.max
+      if (clamped !== raw) target.value = String(clamped)
+    }
+  }
+  if (!target.reportValidity()) return
   let value: string | boolean | number | null = target.value
   if (target instanceof HTMLInputElement) {
     if (target.type === 'checkbox') value = target.checked
-    else if (target.type === 'number') value = target.value === '' ? null : target.valueAsNumber
+    else if (target.type === 'number') value = target.value === '' ? null : Number(target.value)
   } else if (key === 'subrenderWorkers') {
     value = Number(target.value)
   }
@@ -96,6 +127,10 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
   ) {
     setNotice(t('Enter a valid number for {0}.', t(field?.label ?? key)), true)
     return
+  }
+  if (typeof value === 'number') {
+    if (field?.min !== undefined && value < field.min) value = field.min
+    if (field?.max !== undefined && value > field.max) value = field.max
   }
   setLaunchOptionValue(key, value)
 }

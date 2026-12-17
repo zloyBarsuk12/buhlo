@@ -769,20 +769,20 @@ fn tally_resources(p: &NativeProgram, r: &resource::Resources, t: &mut Tally) {
         // Heaps hold dynamic resources, which no used entry lists; code
         // tables are no root parameter.
         if let Some(a) = a
-            && a.param != resource::CODE
+            && let Some(rp) = p.layout.get(a.param)
             && !matches!(
-                p.layout[a.param].root,
+                rp.root,
                 RootType::ResourceHeap | RootType::SamplerHeap
             )
         {
-            traced.insert(p.layout[a.param].user_data);
+            traced.insert(rp.user_data);
         }
     }
     // Root constants are listed as a CBV, read straight from the SGPRs.
     traced.extend(
         r.params
             .iter()
-            .map(|&(_, param, _)| &p.layout[param])
+            .filter_map(|&(_, param, _)| p.layout.get(param))
             .filter(|l| l.root == RootType::Constants)
             .map(|l| l.user_data),
     );

@@ -23,7 +23,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::mem::offset_of;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
@@ -109,6 +109,56 @@ pub(crate) fn kept() -> [u64; 4] {
     ]
 }
 
+/// Cumulative unshed DXIL bytes stored since the start or last [`shed_dxil`].
+pub(crate) static UNSHED_DXIL_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+type WidenedShaderLookup = fn(*const u8, usize) -> Option<(*const u8, usize)>;
+static WIDENED_SHADER_LOOKUP: AtomicUsize = AtomicUsize::new(0);
+static HAS_WIDENED_ORIGINALS: AtomicBool = AtomicBool::new(false);
+static WIDENED_ORIGINALS: std::sync::LazyLock<Mutex<HashMap<[u8; 32], Arc<[u8]>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+type UnpromotedKey = (String, &'static str, bool);
+static UNPROMOTED: std::sync::LazyLock<
+    Mutex<HashMap<UnpromotedKey, (&'static OnceLock<Option<Translated>>, Arc<[u8]>)>>,
+> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Registers a callback mapping a widened compute shader bytecode `(ptr, len)`
+/// back to its original unwidened container `(orig_ptr, orig_len)`.
+pub fn register_widened_shader_lookup(f: WidenedShaderLookup) {
+    WIDENED_SHADER_LOOKUP.store(f as usize, Ordering::Release);
+}
+
+fn lookup_widened_shader(ptr: *const u8, len: usize) -> Option<(*const u8, usize)> {
+    let raw = WIDENED_SHADER_LOOKUP.load(Ordering::Acquire);
+    if raw == 0 || ptr.is_null() || len == 0 {
+        return None;
+    }
+    // SAFETY: `raw` was stored from a valid `WidenedShaderLookup` function pointer.
+    let f: WidenedShaderLookup = unsafe { std::mem::transmute(raw) };
+    f(ptr, len).filter(|&(orig_ptr, orig_len)| !orig_ptr.is_null() && orig_len != 0)
+}
+
+fn note_widened_container(widened: &[u8], orig: &[u8]) {
+    let digest = *blake3::hash(widened).as_bytes();
+    let mut map = WIDENED_ORIGINALS.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(digest).or_insert_with(|| Arc::from(orig));
+    HAS_WIDENED_ORIGINALS.store(true, Ordering::Release);
+}
+
+pub(crate) fn widened_original(container: &[u8]) -> Option<Arc<[u8]>> {
+    if HAS_WIDENED_ORIGINALS.load(Ordering::Acquire) {
+        let digest = *blake3::hash(container).as_bytes();
+        if let Some(orig) = WIDENED_ORIGINALS.lock().unwrap_or_else(|e| e.into_inner()).get(&digest).cloned() {
+            return Some(orig);
+        }
+    }
+    let (orig_ptr, orig_len) = lookup_widened_shader(container.as_ptr(), container.len())?;
+    // SAFETY: callback guarantees `(orig_ptr, orig_len)` references the live original container bytes.
+    let orig = unsafe { std::slice::from_raw_parts(orig_ptr, orig_len) };
+    Some(Arc::from(orig))
+}
+
 /// Whether translated DXIL blobs are shed once warmup finishes (default on;
 /// `LARP_SHED_DXIL=0` disables). Ported from DarlingLucia `03ad2d8`.
 fn shed_dxil_enabled_from(val: Option<&str>) -> bool {
@@ -120,15 +170,29 @@ fn shed_dxil_enabled() -> bool {
 }
 /// Late pipelines can translate again if the entry disappeared after shedding.
 fn reload_dxil(container: &[u8], quad: bool) -> Option<Arc<[u8]>> {
-    let reloaded = if quad {
-        crate::shader_cache::host_shader_quad_masked(container)
-    } else {
-        crate::shader_cache::host_shader(container)
+    reload_dxil_variant(container, quad, false)
+}
+
+fn reload_dxil_variant(container: &[u8], quad: bool, unpromoted: bool) -> Option<Arc<[u8]>> {
+    if !quad && let Some(orig) = widened_original(container) {
+        return match translate_widened_host(container, &orig, unpromoted) {
+            Ok((host, _)) => Some(Arc::from(host.dxil)),
+            Err(e) => {
+                tracing::warn!(error = %e, unpromoted, "shader: shed widened DXIL could not be re-emitted");
+                None
+            }
+        };
+    }
+    let reloaded = match (quad, unpromoted) {
+        (false, false) => crate::shader_cache::host_shader(container),
+        (true, false) => crate::shader_cache::host_shader_quad_masked(container),
+        (false, true) => crate::shader_cache::host_shader_unpromoted(container),
+        (true, true) => crate::shader_cache::host_shader_quad_unpromoted(container),
     };
     match reloaded {
         Ok(host) => Some(Arc::from(host.dxil)),
         Err(e) => {
-            tracing::warn!(error = %e, quad, "shader: shed DXIL could not be reloaded from shader cache");
+            tracing::warn!(error = %e, quad, unpromoted, "shader: shed DXIL could not be reloaded from shader cache");
             None
         }
     }
@@ -138,6 +202,7 @@ fn reload_dxil(container: &[u8], quad: bool) -> Option<Arc<[u8]>> {
 /// pipelines reload DXIL on demand via `Shader::dxil_bytes` without re-pinning.
 /// Only sheds a slot when the disk entry contains the held bytes.
 pub(crate) fn shed_dxil() {
+    UNSHED_DXIL_BYTES.store(0, Ordering::Relaxed);
     if !shed_dxil_enabled() {
         return;
     }
@@ -155,6 +220,18 @@ pub(crate) fn shed_dxil() {
             }
         }
         if let Some(bytes) = s.shed_unreplaced_if_safe() {
+            count += 1;
+            freed += bytes;
+        }
+    }
+    let unpromoted_snapshot: Vec<(bool, &'static OnceLock<Option<Translated>>, Arc<[u8]>)> = {
+        let guard = UNPROMOTED.lock().unwrap_or_else(|e| e.into_inner());
+        guard.iter().map(|((_, _, quad), (slot, container))| (*quad, *slot, Arc::clone(container))).collect()
+    };
+    for (quad, slot, container) in &unpromoted_snapshot {
+        if let Some(bytes) = shed_slot(slot, container, *quad, &|c, q| {
+            crate::shader_cache::cached_dxil_variant(c, q, true)
+        }) {
             count += 1;
             freed += bytes;
         }
@@ -225,6 +302,7 @@ impl Translated {
         *self.dxil.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes);
         KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         KEPT[3].fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+        UNSHED_DXIL_BYTES.fetch_add(len as usize, Ordering::Relaxed);
     }
     /// Returns the shared binding plan computed once for this translation.
     pub(crate) fn plan(&self) -> Arc<host::Plan> {
@@ -259,7 +337,13 @@ impl Shader {
     pub(crate) fn dxil_bytes_for(&self, quad: bool, fallback: bool, lean: bool) -> Option<Arc<[u8]>> {
         if lean {
             let t = self.unpromoted_translated(quad)?;
-            return t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(Arc::clone);
+            if let Some(bytes) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                return Some(Arc::clone(bytes));
+            }
+            if t.replaced || self.container.is_empty() {
+                return None;
+            }
+            return reload_dxil_variant(&self.container, quad, true);
         }
         self.dxil_bytes(quad, fallback)
     }
@@ -319,14 +403,17 @@ impl Shader {
             &self.translated,
             || {
                 let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
+                let widened = self.stage == "compute" && widened_original(&self.container).is_some();
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let unpromoted = crate::shader_cache::replacement_abi(&self.container, &self.hash, Some(self.stage));
+                let unpromoted = !widened
+                    && crate::shader_cache::replacement_abi(&self.container, &self.hash, Some(self.stage));
                 let mut done = translate(&self.container, false, unpromoted, spill_cell);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
                 let mut without = false;
-                if let Err(e) = &done
+                if !widened
+                    && let Err(e) = &done
                     && let Some(t) = untranslated(&self.container, &self.hash, Some(self.stage), spill_cell)
                 {
                     tracing::debug!(
@@ -351,15 +438,18 @@ impl Shader {
                 }
                 // Our own code for the program in place of the translation's, its bindings the
                 // translation's (`shader_replace`); after the save, which keeps the translator's
-                // output.
-                match &mut done {
-                    Ok(t) => {
-                        match replace(&self.container, &self.hash, self.stage, &mut t.host, without) {
-                            Ok(replaced) => t.replaced = replaced,
-                            Err(e) => done = Err(e),
+                // output. Skip `shader_replace` compute DXIL override when widened (e.g.
+                // `191ecaed66eea3b1.compute.hlsl` uses 8-bit tile X vs widened bit-30 tile X).
+                if !widened {
+                    match &mut done {
+                        Ok(t) => {
+                            match replace(&self.container, &self.hash, self.stage, &mut t.host, without) {
+                                Ok(replaced) => t.replaced = replaced,
+                                Err(e) => done = Err(e),
+                            }
                         }
+                        Err(_) => crate::shader_replace::untranslated(&self.hash, self.stage),
                     }
-                    Err(_) => crate::shader_replace::untranslated(&self.hash, self.stage),
                 }
                 if let Ok(t) = &mut done {
                     crate::halves::translated(&self.hash, self.stage, &t.host);
@@ -475,13 +565,12 @@ impl Shader {
         if self.container.is_empty() {
             return self.translated();
         }
-        static UNPROMOTED: std::sync::LazyLock<
-            Mutex<HashMap<(String, &'static str, bool), &'static OnceLock<Option<Translated>>>>,
-        > = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
         let slot: &'static OnceLock<Option<Translated>> = {
             let mut map = UNPROMOTED.lock().unwrap_or_else(|e| e.into_inner());
             let key = (self.hash.clone(), self.stage, quad);
-            *map.entry(key).or_insert_with(|| Box::leak(Box::new(OnceLock::new())))
+            map.entry(key)
+                .or_insert_with(|| (Box::leak(Box::new(OnceLock::new())), Arc::from(self.container.as_slice())))
+                .0
         };
         if let Some(t) = slot.get() {
             return t.as_ref();
@@ -781,6 +870,39 @@ fn untranslated(
     Some(native_half(host, programs))
 }
 
+fn translate_widened_host(
+    widened_container: &[u8],
+    orig_container: &[u8],
+    unpromoted: bool,
+) -> Result<(larp_shader::emit::HostShader, Vec<larp_shader::NativeProgram>), String> {
+    use larp_shader::{Container, FourCC, HwStage};
+    let orig_c = Container::parse(orig_container).map_err(|e| e.to_string())?;
+    let wide_c = Container::parse(widened_container).map_err(|e| e.to_string())?;
+    let programs = match wide_c.part(FourCC::DXIL) {
+        Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    };
+    let native = programs
+        .iter()
+        .find(|p| matches!(p.stage, HwStage::Cs | HwStage::Vs | HwStage::Ps | HwStage::Ms))
+        .ok_or_else(|| "a container without a vertex, pixel, compute or mesh program".to_owned())?;
+    let emit_widened = || -> Result<larp_shader::emit::HostShader, larp_shader::ShaderError> {
+        let p = larp_shader::spill::build(native)?;
+        let st = larp_shader::structure::structure(&p);
+        let res = larp_shader::resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
+        let io = larp_shader::io::raise(&p, native)?;
+        let st = st?;
+        larp_shader::emit::emit(&orig_c, native, &p, &st, &io, &res)
+    };
+    let host = if unpromoted {
+        larp_shader::emit::with_promote_cbvs_disabled(emit_widened)
+    } else {
+        emit_widened()
+    }
+    .map_err(|e| e.to_string())?;
+    Ok((host, programs))
+}
+
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`larp_shader::emit::translate_quad_masked`).
 fn translate(
@@ -792,6 +914,13 @@ fn translate(
     use larp_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
+    if !quad_masked && let Some(orig) = widened_original(container) {
+        let (host, programs) = translate_widened_host(container, &orig, unpromoted)?;
+        if let Some(cell) = builder_spilled {
+            let _ = cell.set(programs.iter().any(larp_shader::spill::is_spilled));
+        }
+        return Ok(native_half(host, programs));
+    }
     let c = Container::parse(container).map_err(|e| e.to_string())?;
     let programs = match c.part(FourCC::DXIL) {
         Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
@@ -1110,9 +1239,15 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
         return None;
     }
     // SAFETY: the title passes `size` bytes of shader code.
-    Some(shader(stage, unsafe {
-        std::slice::from_raw_parts(code.code, code.size)
-    }))
+    let bytes = unsafe { std::slice::from_raw_parts(code.code, code.size) };
+    if stage == "compute"
+        && let Some((orig_ptr, orig_len)) = lookup_widened_shader(code.code, code.size)
+    {
+        // SAFETY: the registered widened-shader lookup yields the live unwidened container slice.
+        let orig = unsafe { std::slice::from_raw_parts(orig_ptr, orig_len) };
+        note_widened_container(bytes, orig);
+    }
+    Some(shader(stage, bytes))
 }
 
 fn hand_out(
@@ -1752,5 +1887,28 @@ mod shed_tests {
         };
         assert_eq!(r.shed_unreplaced_if_safe_with(true, &persisted), Some(1));
         rebalance(r.translated().unwrap());
+    }
+
+    #[test]
+    fn widened_shader_lookup_records_original_for_compute_only() {
+        static WIDE_BUF: &[u8] = b"widened-compute-container";
+        static ORIG_BUF: &[u8] = b"original-191ecaed66eea3b1";
+        fn lookup(ptr: *const u8, len: usize) -> Option<(*const u8, usize)> {
+            (ptr == WIDE_BUF.as_ptr() && len == WIDE_BUF.len()).then_some((ORIG_BUF.as_ptr(), ORIG_BUF.len()))
+        }
+        register_widened_shader_lookup(lookup);
+
+        // Pixel stage must ignore the compute widened lookup.
+        let px = copy("pixel", &Bytecode { code: WIDE_BUF.as_ptr(), size: WIDE_BUF.len() }).unwrap();
+        assert!(!WIDENED_ORIGINALS
+            .lock()
+            .unwrap()
+            .contains_key(blake3::hash(&px.container).as_bytes()));
+
+        // Compute stage records the original container bytes so copied `Shader::container`
+        // allocations on worker threads still resolve `orig_ptr..orig_len`.
+        let cs = copy("compute", &Bytecode { code: WIDE_BUF.as_ptr(), size: WIDE_BUF.len() }).unwrap();
+        assert_ne!(cs.container.as_ptr(), WIDE_BUF.as_ptr());
+        assert_eq!(widened_original(&cs.container).as_deref(), Some(ORIG_BUF));
     }
 }

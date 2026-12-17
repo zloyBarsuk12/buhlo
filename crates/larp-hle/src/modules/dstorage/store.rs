@@ -931,7 +931,7 @@ impl Store {
         }
         // A rejected reservation must never consume another producer's room.
         let n = bytes.len() as u64;
-        let reserved = self.pending.fetch_update(Relaxed, Relaxed, |used| {
+        let reserved = self.pending.try_update(Relaxed, Relaxed, |used| {
             used.checked_add(n).filter(|&total| total <= QUEUE_BYTES)
         });
         if reserved.is_err() {

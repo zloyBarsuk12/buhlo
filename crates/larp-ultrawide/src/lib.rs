@@ -8,7 +8,7 @@
 //!
 //! [`start`] reads (or creates) `uw-options.ini` in the given folder and
 //! starts the in-memory patcher, which waits for the title image to be mapped.
-#![allow(unsafe_code, clippy::all)]
+#![allow(unsafe_code, clippy::all, unsafe_op_in_unsafe_fn)]
 mod options;
 mod patches;
 mod sys;
@@ -61,8 +61,8 @@ pub fn start(dir: PathBuf, game_dir: Option<PathBuf>) -> Started {
 /// `uw-options.ini` is then neither read nor made, and the back-buffer
 /// block, the render-target heaps and the page pool are left to VODKA
 /// ([`options::Options::hosted`]).
-pub fn start_at(dir: PathBuf, game_dir: Option<PathBuf>, custom: Option<(u32, u32)>) -> Started {
-    let _ = std::fs::create_dir_all(&dir);
+fn init_options(dir: &PathBuf, game_dir: Option<PathBuf>, custom: Option<(u32, u32)>) -> (options::Options, Option<(u32, u32)>) {
+    let _ = std::fs::create_dir_all(dir);
     let _ = sys::DIR.set(dir.clone());
     if let Some(game) = game_dir
         && std::env::var_os("VICTORY_GAME_DIR").is_none()
@@ -75,13 +75,6 @@ pub fn start_at(dir: PathBuf, game_dir: Option<PathBuf>, custom: Option<(u32, u3
     if o.disable_upscaling != options::DisableUpscaling::Off {
         set_env("VICTORY_RENDER_SCALE", "1");
     }
-    let patching = patches::wanted(&o) && {
-        let o2 = o.clone();
-        std::thread::Builder::new()
-            .name("ultrawide-patcher".into())
-            .spawn(move || patches::memory_patcher(o2))
-            .is_ok()
-    };
     if o.borderless != options::Borderless::Off {
         let (mode, res) = (o.borderless, o.res);
         std::thread::Builder::new()
@@ -89,7 +82,43 @@ pub fn start_at(dir: PathBuf, game_dir: Option<PathBuf>, custom: Option<(u32, u3
             .spawn(move || window::borderless_watcher(mode, res))
             .ok();
     }
+    (o, ui)
+}
+
+pub fn start_at(dir: PathBuf, game_dir: Option<PathBuf>, custom: Option<(u32, u32)>) -> Started {
+    let (o, ui) = init_options(&dir, game_dir, custom);
+    let patching = patches::wanted(&o) && {
+        let o2 = o.clone();
+        std::thread::Builder::new()
+            .name("ultrawide-patcher".into())
+            .spawn(move || patches::memory_patcher(o2))
+            .is_ok()
+    };
     Started { res: o.res, ui, hosted: o.hosted, patching, ini: dir.join("uw-options.ini") }
+}
+
+/// Resolves ultrawide options like [`start_at`] and stores them for a later
+/// synchronous [`apply_to_image`] call on the loader thread, without spawning
+/// the detached background polling thread.
+pub fn prepare_at(dir: PathBuf, game_dir: Option<PathBuf>, custom: Option<(u32, u32)>) -> Started {
+    let (o, ui) = init_options(&dir, game_dir, custom);
+    let patching = patches::wanted(&o);
+    if patching {
+        patches::store_pending(o.clone());
+    }
+    Started { res: o.res, ui, hosted: o.hosted, patching, ini: dir.join("uw-options.ini") }
+}
+
+/// Synchronously applies the patches prepared by [`prepare_at`] directly to
+/// the mapped title image at `base` on the calling thread, settling the gate.
+pub fn apply_to_image(base: usize) -> bool {
+    patches::apply_to_image(base)
+}
+
+/// Returns the original `(ptr, len)` of the unwidened compute shader container
+/// when `(ptr, len)` matches an active widened container on the current thread.
+pub fn original_for_widened(ptr: *const u8, len: usize) -> Option<(*const u8, usize)> {
+    tiles::original_for_widened(ptr, len)
 }
 
 /// VODKA: whether the patches [`start_at`] asked for are in the game, for

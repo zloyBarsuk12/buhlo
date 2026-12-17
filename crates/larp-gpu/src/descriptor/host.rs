@@ -121,11 +121,11 @@ pub(crate) enum By {
 /// 1d86ea3). Only the heap pass needs to distinguish this from removal.
 pub(crate) enum Mirrored {
     Held,
-    Resolved(Option<View>),
+    Resolved(Option<super::PinnedView>),
 }
 
 impl Mirrored {
-    fn recorded_view(self) -> Option<View> {
+    fn recorded_view(self) -> Option<super::PinnedView> {
         match self {
             Self::Held => None,
             Self::Resolved(view) => view,
@@ -527,7 +527,7 @@ pub(crate) fn near_heaps(va: u64) -> String {
 
 /// The host's limit for shader-visible view heaps on resource binding
 /// tiers 1 and 2; tier 3 hardware may take more.
-const PORTABLE_VIEWS: u32 = 1_000_000;
+pub(super) const PORTABLE_VIEWS: u32 = 1_000_000;
 
 /// The size of every host view heap on a host that takes more than
 /// [`PORTABLE_VIEWS`] (AMD): the title's heap (a little over 1,000,000
@@ -1793,7 +1793,10 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         {
             let [tag, i, generation] = super::read_record::<3>(handle);
-            crate::texevents::nulled_naming((tag == VIEW_TAG).then(|| view_at(i, generation)).flatten().as_ref());
+            crate::texevents::nulled_naming((tag == VIEW_TAG).then(|| view_at(i, generation)).flatten().as_deref());
+        }
+        if u32::from(self.slot_shift(index)) == larp_shader::emit::SHIFT_STRUCTURE {
+            crate::rt::forget_handle(handle);
         }
         self.unmake(&mut made, index);
         true
@@ -1826,6 +1829,9 @@ impl HostHeap {
                     retry.insert(key);
                 }
                 ResetSlot::Clear => {
+                    if u32::from(self.slot_shift(index)) == larp_shader::emit::SHIFT_STRUCTURE {
+                        crate::rt::forget_handle(start + step * u64::from(index));
+                    }
                     self.clear_stale(&mut made, index);
                     cleared += 1;
                 }
@@ -1847,7 +1853,7 @@ impl HostHeap {
                 .then(|| view_at(old_key as u32, (old_key >> 32) as u32))
                 .flatten();
             self.note_buffer(index, None);
-            self.make_null(index, old.as_ref(), was_buffer);
+            self.make_null(index, old.as_deref(), was_buffer);
         } else {
             self.make_null(index, None, false);
             self.note_buffer(index, None);
@@ -2591,7 +2597,7 @@ impl HostHeap {
 
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
     /// title's write of the record.
-    pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
+    pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<super::PinnedView> {
         self.mirror_by(index, handle, if for_draw { By::Draw } else { By::Write })
     }
 
@@ -2599,7 +2605,7 @@ impl HostHeap {
     /// if it changed since, and returns the view recorded there. Buffer
     /// views are made only for draws ([`By::Draw`] and [`By::HeapPass`]),
     /// which also copy their data: a host copy is made on first use.
-    pub(crate) fn mirror_by(&self, index: u32, handle: u64, by: By) -> Option<View> {
+    pub(crate) fn mirror_by(&self, index: u32, handle: u64, by: By) -> Option<super::PinnedView> {
         self.make_from(index, handle, by, false, None).recorded_view()
     }
 
@@ -2695,7 +2701,7 @@ impl HostHeap {
         // by `crate::slotfree`). Asked only of a making that would change
         // the slot.
         let current = if view.is_some() { key } else { 0 };
-        if (again || made.get() != current) && crate::texevents::freed_held(handle, view.as_ref(), for_draw) {
+        if (again || made.get() != current) && crate::texevents::freed_held(handle, view.as_deref(), for_draw) {
             return Mirrored::Resolved(view);
         }
         if self.radeon_descriptor_holds && view.is_none() && crate::slotfree::waits(handle) {
@@ -2709,14 +2715,14 @@ impl HostHeap {
                 {
                     let buffer = self.buffers.contains(index);
                     let was = made.get();
-                    let what = || match view_at(was as u32, (was >> 32) as u32) {
+                    let what = || match view_at(was as u32, (was >> 32) as u32).as_deref() {
                         _ if was == REMADE_AWAY => "a record that named another texture since".to_string(),
                         // The title makes views of no resource (null views): nothing to describe.
                         Some(View::Shader(0, _)) | Some(View::Unordered(0, _, _)) => {
                             "a view of no resource (a null view of the title's)".to_string()
                         }
                         // (A view in the table is of a resource the title has not released.)
-                        Some(View::Shader(r, _)) | Some(View::Unordered(r, _, _)) => {
+                        Some(&View::Shader(r, _)) | Some(&View::Unordered(r, _, _)) => {
                             format!("a view of an object, {}", crate::resource::shape(r as crate::object::This))
                         }
                         Some(View::Placed(_, resource, _)) => format!(
@@ -2729,9 +2735,9 @@ impl HostHeap {
                     let showed = crate::slotfree::nulled(handle, buffer, what, || {
                         let kept =
                             self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some());
-                        let from = match view_at(was as u32, (was >> 32) as u32) {
+                        let from = match view_at(was as u32, (was >> 32) as u32).as_deref() {
                             _ if was == REMADE_AWAY => "a record that named another texture since".to_string(),
-                            Some(View::Placed(buffer, resource, desc)) => {
+                            Some(&View::Placed(buffer, resource, desc)) => {
                                 let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                                 format!(
                                     "a placed view (buffer {buffer}, resource dimension {}, view dimension {}) at {at:#x}, \
@@ -2741,7 +2747,7 @@ impl HostHeap {
                                     crate::mips::is_handle(at)
                                 )
                             }
-                            Some(View::Shader(_, desc)) => {
+                            Some(&View::Shader(_, desc)) => {
                                 format!("a view of an object, view dimension {:?}", desc.map(|d| d[1]))
                             }
                             Some(_) => "a view of another kind".to_string(),
@@ -2777,6 +2783,9 @@ impl HostHeap {
                             (n, first)
                         });
                     }
+                }
+                if u32::from(self.slot_shift(index)) == larp_shader::emit::SHIFT_STRUCTURE {
+                    crate::rt::forget_handle(handle);
                 }
                 self.clear_stale(&mut made, index);
                 crate::texevents::not_shown(handle);
@@ -2854,7 +2863,7 @@ impl HostHeap {
             // Clear an old stride before a texture replaces the buffer.
             // Publish a live stride only after installing the new view.
             let publish_late = self.radeon_descriptor_holds
-                && (matches!(view, View::Constant(..)) || view_stride(&view).is_some());
+                && (matches!(view.as_view(), View::Constant(..)) || view_stride(&view).is_some());
             if !publish_late {
                 self.note_buffer(index, Some((&view, by)));
             }
@@ -2914,6 +2923,11 @@ impl HostHeap {
                 n::clear();
                 n::path(if for_draw { n::PATH_DRAW } else { n::PATH_WRITTEN });
             }
+            let was_structure = u32::from(self.slot_shift(index)) == larp_shader::emit::SHIFT_STRUCTURE;
+            let is_structure = super::structure_address(&view).is_some();
+            if was_structure && !is_structure {
+                crate::rt::forget_handle(handle);
+            }
             let at = self.write_cpu(index);
             // With the bytes a raw buffer view begins early by.
             let kept = if later {
@@ -2963,7 +2977,7 @@ impl HostHeap {
             // A shader view the title placed at an object's memory, made
             // at its write.
             #[cfg(feature = "diagnostics")]
-            if by == By::Write && !event && matches!(&view, View::Placed(false, resource, _) if resource[0] != 1) {
+            if by == By::Write && !event && matches!(view.as_view(), View::Placed(false, resource, _) if resource[0] != 1) {
                 use std::sync::atomic::Ordering::Relaxed;
                 super::MAKINGS[super::PLACED_AT_WRITE].fetch_add(1, Relaxed);
                 if kept.is_none() {
@@ -2986,7 +3000,7 @@ impl HostHeap {
             }
             publish_mirror_key(&mut made, ready, &self.changed, index, publication);
             if let Some(slot) = sampler_slot
-                && matches!(view, View::Sampler(_) | View::ConsoleSampler(_))
+                && matches!(view.as_view(), View::Sampler(_) | View::ConsoleSampler(_))
             {
                 slot.store(made.get(), std::sync::atomic::Ordering::Release);
             }
@@ -3083,7 +3097,7 @@ impl HostHeap {
             let [tag, i, generation] = super::read_record::<3>(h);
             if tag == VIEW_TAG { u64::from(generation) << 32 | u64::from(i) } else { 0 }
         });
-        let ready = match view_at(title as u32, (title >> 32) as u32).filter(crate::texevents::takes) {
+        let ready = match view_at(title as u32, (title >> 32) as u32).filter(|v| crate::texevents::takes(v)) {
             Some(view) => match crate::texevents::peek_ready(&view) {
                 Some(true) => 1,
                 Some(false) => 2,
@@ -4788,7 +4802,7 @@ fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeVi
                 let made = make_inner(&view, at);
                 #[cfg(feature = "diagnostics")]
                 if matches!(made, Ok(None))
-                    && let View::Shader(r, _) = view
+                    && let &View::Shader(r, _) = view.as_view()
                 {
                     crate::nullviews::made(if crate::resource::host_resource(r as crate::object::This).is_none() {
                         crate::nullviews::OLD_NO_HOST
@@ -5005,12 +5019,12 @@ fn make_event_found(
 /// of the resource made for that memory (on first use); one in another
 /// format, of the memory of a texture the host writes, that the pair table
 /// casts (`crate::formatviews`), as a view of that texture.
-pub(crate) fn placed_texture(view: &View) -> Option<View> {
+pub(crate) fn placed_texture(view: &View) -> Option<super::PinnedView> {
     placed_texture_with(view, false)
 }
 
 /// [`placed_texture`]; `making`: for the making of a slot, counted.
-fn placed_texture_with(view: &View, making: bool) -> Option<View> {
+fn placed_texture_with(view: &View, making: bool) -> Option<super::PinnedView> {
     const BUFFER: u32 = 1;
     use crate::formatviews::{N, add};
     let View::Placed(false, resource, desc) = view else {
@@ -5031,7 +5045,7 @@ fn placed_texture_with(view: &View, making: bool) -> Option<View> {
                 add(N::Views, 1);
                 copy.note_cast_view();
             }
-            return Some(View::Shader(written as usize, words));
+            return super::pin_view(View::Shader(written as usize, words));
         }
         Some(Err(why)) if making => add(
             match why {
@@ -5043,7 +5057,7 @@ fn placed_texture_with(view: &View, making: bool) -> Option<View> {
         _ => {}
     }
     let texture = crate::resource::texture_at(address, resource)?;
-    Some(View::Shader(texture as usize, words))
+    super::pin_view(View::Shader(texture as usize, words))
 }
 
 /// What a use of a texture view finds the view to be (`crate::draw`'s
@@ -5063,7 +5077,7 @@ fn placed_texture_with(view: &View, making: bool) -> Option<View> {
 pub(crate) struct TextureUse {
     /// A view the title placed, as a view of the texture made for its
     /// memory or cast over it ([`placed_texture`]); none for any other view.
-    pub(crate) placed: Option<View>,
+    pub(crate) placed: Option<super::PinnedView>,
     /// The host side of the view (as placed).
     pub(crate) side: TextureSide,
 }
@@ -5132,7 +5146,7 @@ impl TextureSide {
 pub(crate) fn texture_use(view: &View) -> Option<TextureUse> {
     const BUFFER: u32 = 1;
     let placed = placed_texture(view);
-    let shown = placed.as_ref().unwrap_or(view);
+    let shown = placed.as_deref().unwrap_or(view);
     let texture = match shown {
         View::Shader(r, _) | View::Unordered(r, ..) => {
             *r != 0 && crate::resource::buffer_bytes(*r as crate::object::This).is_none()
@@ -5774,8 +5788,8 @@ mod tests {
     fn ordinary_mirror_reports_the_record_even_when_the_descriptor_is_held() {
         assert!(Mirrored::Held.recorded_view().is_none());
         assert!(Mirrored::Resolved(None).recorded_view().is_none());
-        let live = Mirrored::Resolved(Some(View::Constant(256, 64)));
-        assert!(matches!(live.recorded_view(), Some(View::Constant(256, 64))));
+        let live = Mirrored::Resolved(Some(crate::descriptor::PinnedView::unpinned(View::Constant(256, 64))));
+        assert!(matches!(live.recorded_view().as_deref(), Some(&View::Constant(256, 64))));
     }
 
     #[test]

@@ -36,7 +36,7 @@ pub struct Paths {
     pub cache_dir: PathBuf,
     pub bindings: PathBuf,
     pub shader_replace: PathBuf,
-    /// Extra mods folder (`LARP_MODS_DIR`), searched before `mods` beside vodka.exe.
+    /// Extra mods folder (`LARP_MODS_DIR`), searched before `mods` beside buhlo.exe.
     pub mods_dir: PathBuf,
 }
 
@@ -506,15 +506,16 @@ pub fn validate_runner_target(path: &Path) -> Result<()> {
 
 fn check_runner_names(path: &Path, resolved: Option<&Path>) -> Result<()> {
     const LAUNCHER: &str =
-        "That is the launcher itself. Check the VODKA core in Settings → Folders.";
+        "That is the launcher itself. Check the BUHLO core in Settings → Folders.";
     for candidate in std::iter::once(path).chain(resolved) {
         if let Some(name) = candidate.file_name() {
             ensure!(
                 !name.eq_ignore_ascii_case(GAME_EXE),
-                "Check the VODKA core in Settings → Folders."
+                "Check the BUHLO core in Settings → Folders."
             );
             ensure!(
-                !name.eq_ignore_ascii_case("vodka-launcher.exe")
+                !name.eq_ignore_ascii_case("buhlo-launcher.exe")
+                    && !name.eq_ignore_ascii_case("vodka-launcher.exe")
                     && !name.eq_ignore_ascii_case("larp-launcher.exe"),
                 LAUNCHER
             );
@@ -542,7 +543,7 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
                     && path
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
-                "Check the VODKA core in Settings → Folders."
+                "Check the BUHLO core in Settings → Folders."
             );
             validate_runner_target(path)?;
         }
@@ -582,27 +583,37 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
 
 #[cfg(any(windows,test))]
 pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
-    let is_legacy_name = paths
+    let file_name = paths
         .larp_exe
         .file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("larp.exe"));
+        .map(str::to_ascii_lowercase);
+    let is_legacy_name = matches!(file_name.as_deref(), Some("vodka.exe" | "larp.exe"));
     if is_legacy_name
         && let Some(parent) = paths.larp_exe.parent()
     {
-        let sibling = parent.join("vodka.exe");
-        if sibling.is_file() {
-            paths.larp_exe = sibling;
+        let buhlo = parent.join("buhlo.exe");
+        if buhlo.is_file() {
+            paths.larp_exe = buhlo;
             return true;
+        }
+        if file_name.as_deref() == Some("larp.exe") {
+            let vodka = parent.join("vodka.exe");
+            if vodka.is_file() {
+                paths.larp_exe = vodka;
+                return true;
+            }
         }
     }
     if (paths.larp_exe.as_os_str().is_empty() || !paths.larp_exe.is_file())
         && let Some(dir) = beside
     {
-        let beside_vodka = dir.join("vodka.exe");
-        if beside_vodka.is_file() {
-            paths.larp_exe = beside_vodka;
-            return true;
+        for name in ["buhlo.exe", "vodka.exe"] {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                paths.larp_exe = candidate;
+                return true;
+            }
         }
     }
     false
@@ -616,11 +627,15 @@ mod tests {
     fn runner_check_uses_both_selected_and_resolved_names() {
         let alias = Path::new("custom-runner.exe");
         let game = Path::new(GAME_EXE);
-        let launcher = Path::new("VODKA-Launcher.exe");
+        let launcher = Path::new("BUHLO-Launcher.exe");
+        let legacy_launcher = Path::new("VODKA-Launcher.exe");
         assert!(check_runner_names(alias, Some(game)).is_err());
         assert!(check_runner_names(game, Some(alias)).is_err());
         assert!(check_runner_names(alias, Some(launcher)).is_err());
         assert!(check_runner_names(launcher, None).is_err());
+        assert!(check_runner_names(alias, Some(legacy_launcher)).is_err());
+        assert!(check_runner_names(legacy_launcher, None).is_err());
+        assert!(check_runner_names(alias, Some(Path::new("buhlo.exe"))).is_ok());
         assert!(check_runner_names(alias, Some(Path::new("vodka.exe"))).is_ok());
     }
 
@@ -777,18 +792,27 @@ mod tests {
     }
 
     #[test]
-    fn migrates_legacy_larp_exe_to_vodka_exe() {
+    fn migrates_legacy_larp_and_vodka_exe_to_buhlo_exe() {
         let dir = tempfile::tempdir().unwrap();
         let legacy = dir.path().join("larp.exe");
         let vodka = dir.path().join("vodka.exe");
+        let buhlo = dir.path().join("buhlo.exe");
         fs::write(&legacy, b"old").unwrap();
-        fs::write(&vodka, b"new").unwrap();
+        fs::write(&vodka, b"mid").unwrap();
         let mut paths = Paths {
-            larp_exe: legacy,
+            larp_exe: legacy.clone(),
             ..Paths::default()
         };
         assert!(migrate_core_exe(&mut paths, None));
         assert_eq!(paths.larp_exe, vodka);
+
+        fs::write(&buhlo, b"new").unwrap();
+        assert!(migrate_core_exe(&mut paths, None));
+        assert_eq!(paths.larp_exe, buhlo);
+
+        paths.larp_exe = legacy;
+        assert!(migrate_core_exe(&mut paths, None));
+        assert_eq!(paths.larp_exe, buhlo);
     }
 
     #[test]

@@ -49,25 +49,29 @@ fn wide(text: *const u16) -> String {
 /// A title image's path is its original file, not our cache copy;
 /// `NULL` means the title's exe.
 pub extern "system" fn GetModuleFileNameW(module: *mut c_void, out: *mut u16, size: u32) -> u32 {
+    if out.is_null() || size == 0 {
+        host::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
     let Some(path) = title_path(module) else {
         return host::get_module_file_name_w(module, out, size);
     };
     let wide: Vec<u16> = path.encode_utf16().collect();
-    // SAFETY: the title passes a buffer of `size` characters.
-    copy_truncated(&wide, unsafe {
-        std::slice::from_raw_parts_mut(out, size as usize)
-    })
+    // SAFETY: checked non-null `out` and non-zero `size`; `write_unaligned` handles any alignment.
+    unsafe { copy_truncated_unaligned(&wide, out, size as usize) }
 }
 
 /// See [`GetModuleFileNameW`].
 pub extern "system" fn GetModuleFileNameA(module: *mut c_void, out: *mut u8, size: u32) -> u32 {
+    if out.is_null() || size == 0 {
+        host::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
     let Some(path) = title_path(module) else {
         return host::get_module_file_name_a(module, out, size);
     };
-    // SAFETY: the title passes a buffer of `size` bytes.
-    copy_truncated(path.as_bytes(), unsafe {
-        std::slice::from_raw_parts_mut(out, size as usize)
-    })
+    // SAFETY: checked non-null `out` and non-zero `size`.
+    unsafe { copy_truncated_unaligned(path.as_bytes(), out, size as usize) }
 }
 
 fn title_path(module: *mut c_void) -> Option<String> {
@@ -81,18 +85,31 @@ fn title_path(module: *mut c_void) -> Option<String> {
 
 /// `GetModuleFileName`'s contract: copy with a NUL; if it does not fit,
 /// truncate to the buffer, report `ERROR_INSUFFICIENT_BUFFER` and return
-/// the buffer size.
-fn copy_truncated<T: Copy + Default>(text: &[T], out: &mut [T]) -> u32 {
-    let Some(room) = out.len().checked_sub(1) else {
+/// the buffer size. Writes via `write_unaligned` so odd-aligned `LPWSTR`
+/// buffers from title code never violate slice alignment preconditions.
+unsafe fn copy_truncated_unaligned<T: Copy + Default>(
+    text: &[T],
+    out: *mut T,
+    len: usize,
+) -> u32 {
+    if out.is_null() {
+        host::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    let Some(room) = len.checked_sub(1) else {
         host::set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return 0;
     };
     let n = text.len().min(room);
-    out[..n].copy_from_slice(&text[..n]);
-    out[n] = T::default();
+    for (i, &ch) in text[..n].iter().enumerate() {
+        // SAFETY: `i < n <= room = len - 1`, within the caller's `len`-element buffer.
+        unsafe { out.add(i).write_unaligned(ch) };
+    }
+    // SAFETY: `n <= len - 1`, within the caller's `len`-element buffer.
+    unsafe { out.add(n).write_unaligned(T::default()) };
     if n < text.len() {
         host::set_last_error(ERROR_INSUFFICIENT_BUFFER);
-        return out.len() as u32;
+        return len as u32;
     }
     n as u32
 }
@@ -769,5 +786,57 @@ mod tests {
         assert_eq!(buf[5], 0);
         assert_eq!(write_locale_wide("fr-FR", buf.as_mut_ptr(), 5), 0);
         assert_eq!(write_locale_wide("fr-FR", std::ptr::null_mut(), 16), 0);
+    }
+
+    #[test]
+    fn get_module_file_name_handles_null_zero_size_and_odd_aligned_lpwstr() {
+        use std::ffi::c_void;
+        use std::path::Path;
+        use super::{GetModuleFileNameA, GetModuleFileNameW, runtime};
+
+        const FAKE_BASE: usize = 0x7123_4000;
+        let expected = r"G:\title\game_scarlett_master.exe";
+        runtime::set_image_path(FAKE_BASE, Path::new(expected));
+        let module = FAKE_BASE as *mut c_void;
+
+        // Null pointer and zero size must return 0 without dereferencing `out`.
+        assert_eq!(GetModuleFileNameW(module, std::ptr::null_mut(), 0), 0);
+        assert_eq!(GetModuleFileNameW(module, std::ptr::null_mut(), 64), 0);
+        assert_eq!(GetModuleFileNameA(module, std::ptr::null_mut(), 0), 0);
+        assert_eq!(GetModuleFileNameA(module, std::ptr::null_mut(), 64), 0);
+        let mut aligned_w = [0xaaaa_u16; 4];
+        let mut aligned_a = [0xaa_u8; 4];
+        assert_eq!(GetModuleFileNameW(module, aligned_w.as_mut_ptr(), 0), 0);
+        assert_eq!(GetModuleFileNameA(module, aligned_a.as_mut_ptr(), 0), 0);
+        assert_eq!(aligned_w[0], 0xaaaa);
+        assert_eq!(aligned_a[0], 0xaa);
+
+        // Odd-byte-aligned LPWSTR write (full + truncated).
+        let mut raw = [0xffu8; 128];
+        let odd_w = unsafe { raw.as_mut_ptr().add(1).cast::<u16>() };
+        assert_eq!(odd_w as usize % 2, 1);
+        let written = GetModuleFileNameW(module, odd_w, 60);
+        let expected_w: Vec<u16> = expected.encode_utf16().collect();
+        assert_eq!(written as usize, expected_w.len());
+        for (i, &ch) in expected_w.iter().enumerate() {
+            assert_eq!(unsafe { odd_w.add(i).read_unaligned() }, ch);
+        }
+        assert_eq!(unsafe { odd_w.add(expected_w.len()).read_unaligned() }, 0);
+        assert_eq!(raw[0], 0xff);
+
+        let truncated = GetModuleFileNameW(module, odd_w, 6);
+        assert_eq!(truncated, 6);
+        for (i, &ch) in expected_w[..5].iter().enumerate() {
+            assert_eq!(unsafe { odd_w.add(i).read_unaligned() }, ch);
+        }
+        assert_eq!(unsafe { odd_w.add(5).read_unaligned() }, 0);
+
+        let mut buf_a = [0xffu8; 64];
+        let written_a = GetModuleFileNameA(module, buf_a.as_mut_ptr(), buf_a.len() as u32);
+        assert_eq!(written_a as usize, expected.len());
+        assert_eq!(&buf_a[..expected.len()], expected.as_bytes());
+        assert_eq!(buf_a[expected.len()], 0);
+
+        runtime::forget_image(FAKE_BASE);
     }
 }

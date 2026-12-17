@@ -166,11 +166,11 @@ async function runProfileAction(name: string): Promise<void> {
         break
       }
       case 'profile-export': {
-        const filename = profileLabel(selected).replace(/[<>:"/\\|?*\x00-\x1f]/g, '-').replace(/[. ]+$/, '') || 'vodka'
+        const filename = profileLabel(selected).replace(/[<>:"/\\|?*\x00-\x1f]/g, '-').replace(/[. ]+$/, '') || 'buhlo'
         const reserved = /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)|^launcher-config$/i.test(filename)
         const path = await save({
           title: t('Export profile'),
-          defaultPath: `${reserved ? 'vodka-' : ''}${filename}.json`,
+          defaultPath: `${reserved ? 'buhlo-' : ''}${filename}.json`,
           filters,
         })
         if (path && selected === state.config.activeProfile) await editProfile({ kind: 'export', path })

@@ -3146,10 +3146,54 @@ pub(crate) fn flips_took(_us: u64) {
     add(FLIP_US, _us);
 }
 
+/// Purges any per-slot metadata recorded for `[base, end)` when a descriptor
+/// heap is destroyed so `REGISTRY.written` and slot maps do not grow unboundedly.
+pub(crate) fn forget_heap_range(base: usize, end: usize) {
+    if base >= end {
+        return;
+    }
+    let range = (base as u64)..(end as u64);
+    if let Some(r) = REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        r.written.retain(|h, _| !range.contains(h));
+        let handles: Vec<u64> = r
+            .by_handle
+            .keys()
+            .chain(r.lingering.keys())
+            .copied()
+            .filter(|h| range.contains(h))
+            .collect();
+        for h in handles {
+            r.forget_slot(h);
+        }
+    }
+    if HOLDING.load(Relaxed) > 0 {
+        let mut h = held();
+        let before = h.len();
+        h.retain(|k, _| !range.contains(k));
+        let removed = before.saturating_sub(h.len()) as u64;
+        if removed > 0 {
+            HOLDING.fetch_sub(removed, Relaxed);
+        }
+    }
+    if FREED_COUNT.load(Relaxed) > 0 {
+        let mut f = freed();
+        let before = f.len();
+        f.retain(|k, _| !range.contains(k));
+        let removed = before.saturating_sub(f.len()) as u64;
+        if removed > 0 {
+            FREED_COUNT.fetch_sub(removed, Relaxed);
+        }
+    }
+}
+
 /// The title gave the placed chunk `[start, start + len)` (window-B
 /// address) back to the pager (`crate::streamed::released`).
 pub(crate) fn released(start: usize, len: usize) {
     let _ = release(start as u64, len as u64, RELEASES);
+    crate::resource::release_placed_range(
+        start as u64,
+        (start as u64).saturating_add(len as u64),
+    );
 }
 
 /// GPU memory `[at, at + len)` of the streaming allocator's arena went
@@ -3540,6 +3584,12 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             q.bytes = q.bytes.saturating_sub(freed);
             q.unbind.extend(unbind);
         });
+        if let Some(o) = OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            let filled_gone: Vec<u64> = o.filled.range(start..end).map(|(&a, _)| a).collect();
+            for a in filled_gone {
+                o.filled.remove(&a);
+            }
+        }
         gone.len() as u64
     })
 }
@@ -3803,10 +3853,17 @@ pub(crate) fn object_created(resource: crate::object::This, kind: crate::resourc
 
 /// The title released texture `resource`: what was kept for it goes.
 pub(crate) fn object_released(resource: crate::object::This) {
+    let prune_filled = crate::resource::is_committed(resource)
+        .then(|| crate::resource::texture_memory(resource).map(|(m, _)| m as u64))
+        .flatten()
+        .filter(|&addr| crate::resource::object_at(addr).is_none());
     with_objects(|o| {
         let key = resource as usize;
         o.fed.remove(&key);
         o.open.remove(&key);
+        if let Some(addr) = prune_filled {
+            o.filled.remove(&addr);
+        }
         #[cfg(feature = "diagnostics")]
         o.seen.remove(&key);
     });

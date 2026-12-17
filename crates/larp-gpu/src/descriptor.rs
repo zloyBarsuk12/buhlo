@@ -25,6 +25,27 @@ pub fn translate_as_host(null_slot: u32) {
     larp_shader::emit::set_view_title_limit(host::title_end(null_slot.saturating_add(1)));
 }
 
+pub(crate) fn view_heap_limit() -> u32 {
+    if crate::vendor::selected() && !crate::shader_cache::offline_warp() {
+        host::probe_view_limit();
+    }
+    match larp_shader::emit::view_heap_limit() {
+        0 => host::PORTABLE_VIEWS - 1,
+        limit => limit,
+    }
+}
+
+pub(crate) fn heap_view_slot() -> u32 {
+    if crate::vendor::selected() && !crate::shader_cache::offline_warp() {
+        host::probe_view_limit();
+    }
+    if larp_shader::emit::view_heap_limit() == 0 {
+        host::title_end(host::PORTABLE_VIEWS) + 1
+    } else {
+        larp_shader::emit::heap_view_slot()
+    }
+}
+
 const HEAP_IIDS: [Iid; 4] = [
     guid(
         0x8efb471d,
@@ -150,9 +171,11 @@ const SHADER_VISIBLE: u32 = 1;
 
 #[cfg(test)]
 pub(crate) fn test_view_heap() -> Box<Heap> {
-    Box::new(Heap { object: Object::new(&FUNCTIONS),
+    let heap = Box::new(Heap { object: Object::new(&FUNCTIONS),
         desc: HeapDesc { kind: VIEWS_KIND, count: 32, flags: SHADER_VISIBLE, nodes: 0 },
-        start: 0, memory: None, host: Default::default(), pending: Default::default() })
+        start: 0, memory: None, host: Default::default(), pending: Default::default() });
+    object::add_ref(std::ptr::from_ref::<Heap>(&heap).cast());
+    heap
 }
 
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
@@ -171,6 +194,7 @@ struct ShaderHeaps {
     generation: std::sync::atomic::AtomicU64,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Default)]
 struct HeapSnapshot {
     ranges: HeapRanges,
@@ -211,6 +235,7 @@ impl ShaderHeaps {
 
     /// Each recording thread reuses one buffer. Take the read lock only on
     /// a change, keeping the lock's reader count off the descriptor write path.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn find(&self, handle: u64, snapshot: &mut HeapSnapshot) -> Option<usize> {
         use std::sync::atomic::Ordering;
         let generation = self.generation.load(Ordering::Acquire);
@@ -224,6 +249,7 @@ impl ShaderHeaps {
     // Copy the ranges and their generation under the same lock. A writer
     // may already have advanced beyond the generation we saw in find.
     #[cold]
+    #[cfg_attr(not(test), allow(dead_code))]
     fn refresh(&self, snapshot: &mut HeapSnapshot) {
         let ranges = self.read();
         snapshot.ranges.clone_from(&ranges);
@@ -238,23 +264,47 @@ fn containing_heap(ranges: &[(u64, u64, usize)], handle: u64) -> Option<usize> {
     Some(at)
 }
 
-/// The shader-visible heap holding `handle`, and the descriptor's index.
-fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
-    thread_local! {
-        static LOCAL: std::cell::RefCell<HeapSnapshot> = const {
-            std::cell::RefCell::new(HeapSnapshot { ranges: Vec::new(), generation: 0 })
-        };
+/// RAII COM reference guard keeping a shader-visible [`Heap`] and its backing
+/// memory alive after `SHADER_HEAPS.read()` is released.
+struct PinnedHeap(std::ptr::NonNull<Heap>);
+
+// SAFETY: `Heap` is a thread-safe COM object synchronized via atomic refcounts and internal locks.
+unsafe impl Send for PinnedHeap {}
+unsafe impl Sync for PinnedHeap {}
+
+impl std::ops::Deref for PinnedHeap {
+    type Target = Heap;
+
+    fn deref(&self) -> &Heap {
+        // SAFETY: pinned by an active COM reference until `Drop`.
+        unsafe { self.0.as_ref() }
     }
-    let at = LOCAL
-        .try_with(|local| SHADER_HEAPS.find(handle, &mut local.borrow_mut()))
-        .unwrap_or_else(|_| {
-            // Thread-local destruction may already have run.
-            containing_heap(&SHADER_HEAPS.read(), handle)
-        })?;
-    // SAFETY: the snapshot copies addresses only. As before, callers must
-    // keep the heap live throughout access to its descriptors.
-    let heap = unsafe { &*(at as *const Heap) };
-    Some((heap, heap.index(handle)?))
+}
+
+impl Drop for PinnedHeap {
+    fn drop(&mut self) {
+        release(self.0.as_ptr().cast());
+    }
+}
+
+fn pin_shader_heap(handle: u64) -> Option<PinnedHeap> {
+    let ranges = SHADER_HEAPS.read();
+    let at = containing_heap(&ranges, handle)?;
+    // SAFETY: `at` remains allocated while present in `SHADER_HEAPS` under
+    // `ranges.read()`, because `release` removes `at` under `ranges.write()`
+    // inside `release_boxed_held` before freeing `Box<Heap>`.
+    if unsafe { object::add_ref_alive(at as This) } {
+        std::ptr::NonNull::new(at as *mut Heap).map(PinnedHeap)
+    } else {
+        None
+    }
+}
+
+/// The shader-visible heap holding `handle`, and the descriptor's index.
+fn shader_slot(handle: u64) -> Option<(PinnedHeap, u32)> {
+    let heap = pin_shader_heap(handle)?;
+    let index = heap.index(handle)?;
+    Some((heap, index))
 }
 
 /// Runs `f` on `handle`'s host heap slot once materialized, or queues `index`
@@ -310,6 +360,7 @@ pub(crate) fn mirror_now(handle: u64) {
 /// the next view made on any thread.
 pub fn view_slot_freeing(handle: u64) {
     crate::texevents::slot_freed(handle);
+    crate::rt::forget_handle(handle);
 }
 
 /// The title gave the view slot at `handle` back to its pool of single
@@ -361,9 +412,11 @@ pub(crate) fn remake(handle: u64, by: host::By) {
     with_host_or_pending(handle, |host, index| host.remake(index, handle, by, None));
 }
 
-/// Pin only a materialized host heap between slots. A placement can be
+/// Pin both the title [`Heap`] (so `Heap::memory` remains live for `read_record`)
+/// and its materialized [`host::HostHeap`] between slots. A placement can be
 /// reused after destruction, so check the registry generation on every hit.
 struct BatchHeap {
+    _pinned: PinnedHeap,
     range: std::ops::Range<u64>,
     generation: u64,
     step: u64,
@@ -379,13 +432,21 @@ impl BatchHeap {
         if ranges[..i].iter().any(|&(a, b, _)| a < end && start < b) {
             return None;
         }
-        // SAFETY: removal at heap destruction needs the write lock.
-        let heap = unsafe { &*(at as *const Heap) };
+        // SAFETY: `at` remains live while present in `SHADER_HEAPS` under `ranges.read()`.
+        if !unsafe { object::add_ref_alive(at as This) } {
+            return None;
+        }
+        let pinned = PinnedHeap(std::ptr::NonNull::new(at as *mut Heap)?);
+        let generation = SHADER_HEAPS.generation.load(std::sync::atomic::Ordering::Relaxed);
+        drop(ranges);
+        let step = u64::from(increment(pinned.desc.kind)?);
+        let host = pinned.host.get()?.as_ref()?.clone();
         Some(Self {
+            _pinned: pinned,
             range: start..end,
-            generation: SHADER_HEAPS.generation.load(std::sync::atomic::Ordering::Relaxed),
-            step: u64::from(increment(heap.desc.kind)?),
-            host: heap.host.get()?.as_ref()?.clone(),
+            generation,
+            step,
+            host,
         })
     }
 
@@ -418,8 +479,8 @@ pub(crate) fn remake_batch(handles: &[u64], by: host::By, force_level_refresh: b
 /// The title address of the top level that the structure view at `handle`
 /// names, if a shader-visible heap holds one there.
 pub(crate) fn structure_view_at(handle: u64) -> Option<u64> {
-    shader_slot(handle)?;
-    view(handle).as_ref().and_then(structure_address)
+    let _heap = shader_slot(handle)?;
+    view(handle).as_deref().and_then(structure_address)
 }
 
 /// The title address of the top level a structure view (a shader view of
@@ -449,21 +510,32 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
-    let heaps = SHADER_HEAPS.read();
-    if heaps.iter().any(|&(_, _, h)| h == heap)
-        // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
-    {
+    let host = {
+        let heaps = SHADER_HEAPS.read();
+        // SAFETY: `heap` remains live while present in `SHADER_HEAPS` under `heaps.read()`.
+        if !heaps.iter().any(|&(_, _, h)| h == heap) || !unsafe { object::add_ref_alive(heap as This) } {
+            return;
+        }
+        let Some(ptr) = std::ptr::NonNull::new(heap as *mut Heap) else { return };
+        let pinned = PinnedHeap(ptr);
+        drop(heaps);
+        pinned.host.get().and_then(Clone::clone)
+    };
+    if let Some(host) = host {
         host.release(first, n);
     }
 }
 
 impl Drop for Heap {
     fn drop(&mut self) {
+        let start = self.start as usize;
+        let end = self.end() as usize;
         if self.desc.shader_visible() {
             let at = std::ptr::from_ref::<Heap>(self) as usize;
             SHADER_HEAPS.change(|heaps| heaps.retain(|&(_, _, h)| h != at));
         }
+        crate::texevents::forget_heap_range(start, end);
+        crate::rt::forget_heap_range(start, end);
         // Both caches are keyed by the HostHeap's address, which a later
         // Box<Heap> may reuse. Drop them before this heap's fields go.
         if let Some(Some(host)) = self.host.get() {
@@ -598,6 +670,106 @@ pub(crate) enum View {
     /// access, the resource description, then the view's (the plain one
     /// followed by the memory address and console fields).
     Placed(bool, [u32; 14], [u32; 16]),
+}
+
+/// RAII wrapper around a [`View`] holding COM references on any live
+/// [`Resource`](crate::resource) pointers (`View::Shader`, `View::Unordered`)
+/// acquired while holding `VIEWS.lock()`, and releasing them on `Drop`.
+#[derive(Debug)]
+pub(crate) struct PinnedView {
+    view: View,
+    pins: [usize; 2],
+}
+
+// SAFETY: `View` contains plain words/addresses and `pins` hold thread-safe COM references.
+unsafe impl Send for PinnedView {}
+unsafe impl Sync for PinnedView {}
+
+impl PinnedView {
+    pub(crate) fn unpinned(view: View) -> Self {
+        Self { view, pins: [0, 0] }
+    }
+
+    pub(crate) fn as_view(&self) -> &View {
+        &self.view
+    }
+
+    pub(crate) fn clone_view(&self) -> View {
+        self.view.clone()
+    }
+}
+
+pub(crate) fn pin_view(view: View) -> Option<PinnedView> {
+    let [r0, r1] = view.resources();
+    let p0 = crate::resource::try_pin_resource(r0).ok()?;
+    let p1 = match crate::resource::try_pin_resource(r1) {
+        Ok(p1) => p1,
+        Err(()) => {
+            if p0 != 0 {
+                crate::resource::release(p0 as This);
+            }
+            return None;
+        }
+    };
+    Some(PinnedView { view, pins: [p0, p1] })
+}
+
+impl std::ops::Deref for PinnedView {
+    type Target = View;
+
+    fn deref(&self) -> &View {
+        &self.view
+    }
+}
+
+impl AsRef<View> for PinnedView {
+    fn as_ref(&self) -> &View {
+        &self.view
+    }
+}
+
+impl Clone for PinnedView {
+    fn clone(&self) -> Self {
+        for p in self.pins {
+            if p != 0 {
+                object::add_ref(p as This);
+            }
+        }
+        Self {
+            view: self.view.clone(),
+            pins: self.pins,
+        }
+    }
+}
+
+impl Drop for PinnedView {
+    fn drop(&mut self) {
+        for p in self.pins {
+            if p != 0 {
+                crate::resource::release(p as This);
+            }
+        }
+    }
+}
+
+impl PartialEq for PinnedView {
+    fn eq(&self, other: &Self) -> bool {
+        self.view == other.view
+    }
+}
+
+impl Eq for PinnedView {}
+
+impl PartialEq<View> for PinnedView {
+    fn eq(&self, other: &View) -> bool {
+        &self.view == other
+    }
+}
+
+impl PartialEq<PinnedView> for View {
+    fn eq(&self, other: &PinnedView) -> bool {
+        self == &other.view
+    }
 }
 
 impl View {
@@ -1337,8 +1509,9 @@ pub(crate) fn make_waiting() {
             let Some((heap, index)) = shader_slot(handle) else {
                 continue;
             };
-            let same = match view(handle) {
-                Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r == resource,
+            let pinned = view(handle);
+            let same = match pinned.as_deref() {
+                Some(&View::Shader(r, _) | &View::Unordered(r, _, _)) => r == resource,
                 _ => false,
             };
             if same && let Some(Some(host)) = heap.host.get() {
@@ -1759,16 +1932,21 @@ pub(crate) fn forget(resource: usize) {
 }
 
 /// The view the record words `i` and `generation` name: the one they hold
-/// whole, or the view of entry `i` if `generation` is still its own.
-fn view_at(i: u32, generation: u32) -> Option<View> {
+/// whole, or the view of entry `i` if `generation` is still its own, with any
+/// referenced [`Resource`](crate::resource) pinned via `add_ref_alive` under
+/// `VIEWS.lock()`.
+fn view_at(i: u32, generation: u32) -> Option<PinnedView> {
     match generation >> KIND_SHIFT {
         0 => {
             let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
             let (view, current) = views.list.get(i as usize)?;
-            (*current == generation).then(|| view.clone())
+            if *current != generation {
+                return None;
+            }
+            pin_view(view.clone())
         }
-        CONSTANT => Some(constant_of(i, generation)),
-        PLACED | MIP => placed_of(i, generation),
+        CONSTANT => Some(PinnedView::unpinned(constant_of(i, generation))),
+        PLACED | MIP => placed_of(i, generation).map(PinnedView::unpinned),
         _ => None,
     }
 }
@@ -1790,21 +1968,22 @@ pub(crate) enum Named {
 /// numbers the title wrote into data (`crate::tableslots`).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn named(handle: u64) -> Named {
-    if !shader_slot(handle).is_some_and(|(heap, _)| !heap.samplers()) {
+    let Some((_heap, _)) = shader_slot(handle).filter(|(heap, _)| !heap.samplers()) else {
         return Named::Outside;
-    }
+    };
     let [tag, i, generation] = read_record::<3>(handle);
     if tag != VIEW_TAG {
         return Named::None(tag);
     }
-    view_at(i, generation).map_or(Named::Ended, Named::View)
+    view_at(i, generation).map_or(Named::Ended, |v| Named::View(v.clone_view()))
 }
 
 /// The view recorded at `handle`, if one is (and its resource is alive).
-pub(crate) fn view(handle: u64) -> Option<View> {
+pub(crate) fn view(handle: u64) -> Option<PinnedView> {
     if handle == 0 {
         return None;
     }
+    let _heap = pin_shader_heap(handle);
     let [tag, i, generation] = read_record::<3>(handle);
     if tag != VIEW_TAG {
         return None;
@@ -1958,8 +2137,8 @@ pub(crate) fn record_from_words(words: [u64; 4]) -> Option<DecodedRecord> {
     Some(DecodedRecord::Staged(Record { i, generation, carried: [a, b, c, d, e] }))
 }
 
-/// Resolves the [`View`] of a non-constant [`Record`] (`i`, `generation`) without re-reading memory.
-pub(crate) fn view_of_record(r: &Record) -> Option<View> {
+/// Resolves the [`PinnedView`] of a non-constant [`Record`] (`i`, `generation`) without re-reading memory.
+pub(crate) fn view_of_record(r: &Record) -> Option<PinnedView> {
     view_at(r.i, r.generation)
 }
 
@@ -2063,8 +2242,10 @@ fn event_record(handle: u64, view: View) {
     // A persistent table's lock, if this is one's slot in a rewrite, before
     // the host heap's lock below, not under it.
     crate::tablefill::will_write(handle, 1);
-    let in_shader_heap = apart_from_makings(handle, || {
-        crate::texevents::slot_writing(handle, u64::from(generation) << 32 | u64::from(i));
+    let in_shader_heap = apart_from_makings(handle, |in_shader_heap| {
+        if in_shader_heap {
+            crate::texevents::slot_writing(handle, u64::from(generation) << 32 | u64::from(i));
+        }
         write_words_in_table(handle, i, generation, Some(carried));
     });
     // Visibility is fixed at heap creation. A CPU record copied into a
@@ -2082,18 +2263,18 @@ fn event_record(handle: u64, view: View) {
 /// does) and no lock of this module's.
 /// Returns whether the slot belongs to a shader-visible heap, including
 /// one still waiting for its first bind.
-fn apart_from_makings(handle: u64, f: impl FnOnce()) -> bool {
+fn apart_from_makings(handle: u64, f: impl FnOnce(bool)) -> bool {
     let Some((heap, index)) = shader_slot(handle) else {
-        f();
+        f(false);
         return false;
     };
     let pending = heap.host.get().is_none().then(|| heap.pending.lock().unwrap_or_else(|e| e.into_inner()));
     match heap.host.get() {
         Some(Some(host)) => {
             drop(pending);
-            host.apart(index, f);
+            host.apart(index, || f(true));
         }
-        _ => f(),
+        _ => f(true),
     }
     true
 }
@@ -2298,7 +2479,33 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     object::answer(DESCRIPTOR_HEAP, iid, found, out)
 }
 extern "system" fn release(this: This) -> u32 {
-    object::release_boxed::<Heap>(this)
+    let mut removed_range = None;
+    let left = object::release_boxed_held::<Heap, ()>(this, || {
+        let mut ranges = SHADER_HEAPS.ranges.write().unwrap_or_else(|e| e.into_inner());
+        let before = ranges.len();
+        ranges.retain(|&(start, end, at)| {
+            if at == this as usize {
+                removed_range = Some((start, end));
+                false
+            } else {
+                true
+            }
+        });
+        if ranges.len() != before {
+            let next = SHADER_HEAPS
+                .generation
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .saturating_add(1);
+            SHADER_HEAPS
+                .generation
+                .store(next, std::sync::atomic::Ordering::Release);
+        }
+    });
+    if let Some((start, end)) = removed_range {
+        crate::texevents::forget_heap_range(start as usize, end as usize);
+        crate::rt::forget_heap_range(start as usize, end as usize);
+    }
+    left
 }
 extern "system" fn desc(this: This, out: *mut HeapDesc) {
     if !out.is_null() {
@@ -2373,7 +2580,7 @@ mod shader_heap_tests {
 
         impl Drop for LateLookup {
             fn drop(&mut self) {
-                let found = shader_slot(self.0.start).is_some_and(|(h, i)| std::ptr::eq(h, &*self.0) && i == 0);
+                let found = shader_slot(self.0.start).is_some_and(|(h, i)| std::ptr::eq(&*h, &*self.0) && i == 0);
                 let _ = self.1.send(found);
             }
         }

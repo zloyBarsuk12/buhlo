@@ -1664,18 +1664,40 @@ pub(crate) fn size_copied(l: &HostList, to: usize, from: usize, len: u64) -> boo
     if len != 8 {
         return false;
     }
-    if off() && OFF_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).contains(&(from as u64)) {
+    if off() && OFF_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(from as u64)) {
         l.defer_write(to as *mut u8, crate::queue::Written::Value(OFF_SIZE), 8);
         C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         return true;
     }
-    let Some((post, at)) = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).get(&(from as u64)).cloned() else {
+    let Some((post, at)) = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(from as u64)) else {
         return false;
     };
     l.defer_write(to as *mut u8, crate::queue::Written::Mapped(at), 8);
     l.hold(Box::new(post));
     C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
     true
+}
+
+/// Prunes any unconsumed post-build staging slots in `[from, to)` when the
+/// underlying title memory range is released or unreserved.
+pub(crate) fn prune_slots_range(from: u64, to: u64) {
+    if from >= to {
+        return;
+    }
+    {
+        let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<u64> = slots.range(from..to).map(|(&k, _)| k).collect();
+        for k in keys {
+            slots.remove(&k);
+        }
+    }
+    if off() {
+        let mut off_slots = OFF_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<u64> = off_slots.range(from..to).copied().collect();
+        for k in keys {
+            off_slots.remove(&k);
+        }
+    }
 }
 
 fn map() -> std::sync::RwLockWriteGuard<'static, Option<Structures>> {
@@ -2332,10 +2354,14 @@ fn ended(_at: u64, gone: Option<Displaced>) {
 /// locks are taken in MAP -> HEAP_SLOTS order. Retirement and resource drops
 /// happen outside both locks. Neither is held when acquiring the pager's locks.
 pub(crate) fn released(at: usize, len: usize) {
-    if made().is_none() || len == 0 {
+    if len == 0 {
         return;
     }
-    let (from, to) = (at as u64, at as u64 + len as u64);
+    let (from, to) = (at as u64, (at as u64).saturating_add(len as u64));
+    prune_slots_range(from, to);
+    if made().is_none() {
+        return;
+    }
     let ended_here: Vec<(u64, Displaced)> = {
         let mut m = map();
         let Some(m) = m.as_mut() else { return };
@@ -3034,6 +3060,7 @@ struct Slots {
 unsafe impl Send for Slots {}
 
 static HEAP_SLOTS: Mutex<Option<Slots>> = Mutex::new(None);
+static HEAP_SLOTS_COUNT: AtomicU64 = AtomicU64::new(0);
 
 fn heap_slots() -> std::sync::MutexGuard<'static, Option<Slots>> {
     HEAP_SLOTS.lock().unwrap_or_else(|e| e.into_inner())
@@ -3049,6 +3076,57 @@ fn heap_slots_mut() -> std::sync::MutexGuard<'static, Option<Slots>> {
     let guard = heap_slots();
     SLOTS_EPOCH.fetch_add(1, Ordering::Relaxed);
     guard
+}
+
+/// Removes `handle` from [`HEAP_SLOTS`] when a descriptor slot is freed or
+/// overwritten with a non-structure view, retiring any displaced top level.
+pub(crate) fn forget_handle(handle: u64) {
+    if HEAP_SLOTS_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let old = {
+        let mut guard = heap_slots();
+        let Some(s) = guard.as_mut() else { return };
+        let Some((_, shown)) = s.by_handle.remove(&handle) else { return };
+        SLOTS_EPOCH.fetch_add(1, Ordering::Relaxed);
+        HEAP_SLOTS_COUNT.store(s.by_handle.len() as u64, Ordering::Relaxed);
+        shown
+    };
+    if let Some(old) = old {
+        crate::host::retire(old);
+    }
+}
+
+/// Removes all handles in `[base, end)` from [`HEAP_SLOTS`] when a descriptor
+/// heap is destroyed, retiring any displaced top levels.
+pub(crate) fn forget_heap_range(base: usize, end: usize) {
+    if base >= end || HEAP_SLOTS_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let range = (base as u64)..(end as u64);
+    let mut retired = Vec::new();
+    {
+        let mut guard = heap_slots();
+        let Some(s) = guard.as_mut() else { return };
+        let before = s.by_handle.len();
+        s.by_handle.retain(|&h, (_, shown)| {
+            if range.contains(&h) {
+                if let Some(old) = shown.take() {
+                    retired.push(old);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if s.by_handle.len() != before {
+            SLOTS_EPOCH.fetch_add(1, Ordering::Relaxed);
+            HEAP_SLOTS_COUNT.store(s.by_handle.len() as u64, Ordering::Relaxed);
+        }
+    }
+    if !retired.is_empty() {
+        crate::host::retire(retired);
+    }
 }
 
 /// Counts: remakes retired (at a build's submission), remakes run (when it finished), slots made
@@ -3078,6 +3156,7 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     let Some(shown) = shown else {
         H[H_UNREADY].fetch_add(1, Ordering::Relaxed);
         let old = s.by_handle.insert(handle, (title, None));
+        HEAP_SLOTS_COUNT.store(s.by_handle.len() as u64, Ordering::Relaxed);
         drop(guard);
         if let Some((_, Some(old))) = old {
             crate::host::retire(old);
@@ -3099,6 +3178,7 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     let resource = shown.resource.clone();
     // What it showed before goes once the submissions running now have finished.
     let old = s.by_handle.insert(handle, (title, Some(shown)));
+    HEAP_SLOTS_COUNT.store(s.by_handle.len() as u64, Ordering::Relaxed);
     drop(guard);
     if let Some((_, Some(old))) = old {
         crate::host::retire(old);
@@ -3172,11 +3252,14 @@ fn remove_stale(stale: &[(u64, u64)]) {
     if let Some(s) = heap_slots_mut().as_mut() {
         for &(h, title) in stale {
             if s.by_handle.get(&h).is_some_and(|(t, _)| *t == title)
-                && let Some((_, Some(shown))) = s.by_handle.remove(&h)
+                && let Some((_, shown)) = s.by_handle.remove(&h)
             {
-                old.push(shown);
+                if let Some(shown) = shown {
+                    old.push(shown);
+                }
             }
         }
+        HEAP_SLOTS_COUNT.store(s.by_handle.len() as u64, Ordering::Relaxed);
     }
     if !old.is_empty() {
         crate::host::retire(old);

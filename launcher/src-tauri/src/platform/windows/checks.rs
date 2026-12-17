@@ -22,7 +22,9 @@ use windows::{
 // ---------------------------------------------------------------------------
 
 pub(crate) fn run(program: &str, args: &[&str]) -> Option<String> {
-    let out = command(program).args(args).output().ok()?;
+    let mut cmd = command(program);
+    cmd.args(args);
+    let out = super::lease::spawn_output(&mut cmd).ok()?;
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
@@ -73,17 +75,16 @@ fn elevated_powershell_command(script: &str) -> String {
 /// (ERROR_CANCELLED), not `exit $null`, which is 0.
 pub(crate) fn elevated_powershell(script: &str) -> Result<()> {
     let outer = elevated_powershell_command(script);
-    let status = command("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            &outer,
-        ])
-        .status()
-        .context("Starting PowerShell")?;
+    let mut cmd = command("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        &outer,
+    ]);
+    let status = super::lease::spawn_status(&mut cmd).context("Starting PowerShell")?;
     if !status.success() {
         bail!("The change was not made (administrator approval canceled or failed).");
     }
@@ -190,12 +191,9 @@ pub(crate) fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<
         return None;
     }
     crate::instance::probe(exe.parent()?, || {
-        let code = command(exe)
-            .current_dir(root)
-            .arg("nvprofile")
-            .status()
-            .ok()?
-            .code();
+        let mut cmd = command(exe);
+        cmd.current_dir(root).arg("nvprofile");
+        let code = super::lease::spawn_status(&mut cmd).ok()?.code();
         Some(nvprofile_check(code))
     })
 }
@@ -203,7 +201,7 @@ pub(crate) fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<
 pub(crate) fn nvprofile_check(code: Option<i32>) -> Check {
     let title = "NVIDIA shader cache profile";
     match code {
-        Some(0) => Check::new("nvprofile", title, Status::Ok, "The driver's shader heap is raised for vodka.exe (fewer 0x887A0005 device resets)."),
+        Some(0) => Check::new("nvprofile", title, Status::Ok, "The driver's shader heap is raised for buhlo.exe (fewer 0x887A0005 device resets)."),
         Some(2) => Check::new("nvprofile", title, Status::Warn, "The driver's shader heap is at its default 512 MB: 8 GB cards can hit 0x887A0005 device resets.")
             .fix("Apply NVIDIA profile", true, false),
         _ => Check::new("nvprofile", title, Status::Info, "Could not be checked."),
@@ -310,7 +308,7 @@ pub(crate) fn check_gpu_preference(facts: &Facts, exe: &Path) -> Option<Check> {
 }
 
 pub(crate) fn gpu_pref_check(value: Option<&str>) -> Check {
-    let title = "GPU used by vodka.exe";
+    let title = "GPU used by buhlo.exe";
     let Some(value) = value else {
         return Check::new("gpupref", title, Status::Info, "Could not be checked.");
     };
@@ -497,7 +495,7 @@ pub(crate) fn check_controllers(procs: &[String]) -> Check {
             "remappers",
             title,
             Status::Ok,
-            "None running. If buttons still feel swapped, turn off Steam Input for VODKA (when added to Steam) and the controller's own remap app (e.g. SCUF).",
+            "None running. If buttons still feel swapped, turn off Steam Input for BUHLO (when added to Steam) and the controller's own remap app (e.g. SCUF).",
         )
     } else {
         Check::new(
@@ -505,7 +503,7 @@ pub(crate) fn check_controllers(procs: &[String]) -> Check {
             title,
             Status::Warn,
             format!(
-                "{} running: it can swap triggers and bumpers or send each button twice. Close it while playing (VODKA reads Xbox, PlayStation and most pads directly).",
+                "{} running: it can swap triggers and bumpers or send each button twice. Close it while playing (BUHLO reads Xbox, PlayStation and most pads directly).",
                 found.join(", ")
             ),
         )
@@ -618,7 +616,19 @@ pub(crate) fn setup_fix<'a>(id: &str, exe: &'a Path) -> Result<SetupFix<'a>> {
 fn pagefile_fix_script(sys_drive: &str) -> String {
     let drive = extract_drive(sys_drive).unwrap_or_else(|| "C:".into());
     format!(
-        "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management' -Name PagingFiles -Type MultiString -Value '{drive}\\pagefile.sys 0 0'"
+        "$k = 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management'; \
+         $cur = @((Get-ItemProperty -LiteralPath $k -Name PagingFiles -ErrorAction SilentlyContinue).PagingFiles); \
+         $seen = @{{}}; \
+         $out = @(foreach ($e in $cur) {{ \
+             if ([string]::IsNullOrWhiteSpace($e)) {{ continue }} \
+             $p = (($e.Trim() -replace '^\\\\\\?\\?\\\\', '') -replace '\\s+\\d+(?:\\s+\\d+)?$', '').Trim(); \
+             if ($p -match '^[A-Za-z]:\\\\[^\\r\\n]+$' -and (Test-Path -LiteralPath $p.Substring(0, 3))) {{ \
+                 $id = $p.ToLowerInvariant(); \
+                 if (-not $seen.ContainsKey($id)) {{ $seen[$id] = $true; \"$p 0 0\" }} \
+             }} \
+         }}); \
+         if ($out.Count -eq 0) {{ $out = @('{drive}\\pagefile.sys 0 0') }}; \
+         Set-ItemProperty -LiteralPath $k -Name PagingFiles -Type MultiString -Value $out"
     )
 }
 
@@ -654,7 +664,7 @@ pub(crate) fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
         }
         SetupFix::GpuPref(exe) => {
             set_gpu_pref_high(exe).context("Windows refused the GPU preference.")?;
-            Ok("vodka.exe now runs on the High performance GPU.".into())
+            Ok("buhlo.exe now runs on the High performance GPU.".into())
         }
         SetupFix::Shaders => crate::pcsetup::shaders::clean_shaders(config, root),
     }
@@ -779,16 +789,53 @@ mod tests {
     }
 
     #[test]
-    fn pagefile_fix_script_sanitizes_system_drive_and_elevated_quotes_unicode() {
+    fn pagefile_fix_script_sanitizes_system_drive_preserves_existing_drives_and_quotes_unicode() {
         let clean = pagefile_fix_script(r"d:\");
-        assert!(clean.contains(r"-Value 'D:\pagefile.sys 0 0'"), "{clean}");
+        assert!(clean.contains(r"@('D:\pagefile.sys 0 0')"), "{clean}");
 
         let tainted = pagefile_fix_script("'; calc.exe; #");
-        assert!(tainted.contains(r"-Value 'C:\pagefile.sys 0 0'"), "{tainted}");
+        assert!(tainted.contains(r"@('C:\pagefile.sys 0 0')"), "{tainted}");
         assert!(!tainted.contains("calc.exe"), "{tainted}");
 
         let outer = elevated_powershell_command("Write-Host 'a' \u{2019}b");
         assert!(outer.contains("''a''"), "{outer}");
         assert!(outer.contains("\u{2019}\u{2019}b"), "{outer}");
+
+        // Exercise the exact PowerShell multi-string transformation offline with mocked cmdlets.
+        let run_mock = |sys_drive: &str, current: &str, valid_drives: &str| -> String {
+            let script = pagefile_fix_script(sys_drive);
+            let harness = format!(
+                "$script:captured = @(); \
+                 function Get-ItemProperty {{ [pscustomobject]@{{ PagingFiles = @({current}) }} }} \
+                 function Test-Path {{ param($LiteralPath) @({valid_drives}) -contains $LiteralPath.ToUpperInvariant() }} \
+                 function Set-ItemProperty {{ param($LiteralPath, $Name, $Type, $Value) $script:captured = @($Value) }} \
+                 {script}; \
+                 $script:captured -join '|'"
+            );
+            run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &harness])
+                .unwrap()
+                .trim()
+                .to_owned()
+        };
+
+        // Preserves non-C: drive and converts fixed small cap to System Managed `0 0` without forcing C:.
+        assert_eq!(
+            run_mock("C:", r"'D:\pagefile.sys 4096 8192'", r"'C:\','D:\'"),
+            r"D:\pagefile.sys 0 0"
+        );
+        // Preserves multiple drives (including NT `\??\` prefix and spaces in path) and deduplicates.
+        assert_eq!(
+            run_mock(
+                "C:",
+                r"'\??\E:\Swap Folder\pagefile.sys 2048 4096','D:\pagefile.sys 0 0','d:\pagefile.sys 1024 1024'",
+                r"'C:\','D:\','E:\'"
+            ),
+            r"E:\Swap Folder\pagefile.sys 0 0|D:\pagefile.sys 0 0"
+        );
+        // Falls back to sanitized SystemDrive when PagingFiles is empty, auto `?:`, or points to missing drives.
+        assert_eq!(
+            run_mock("C:", r"'?:\pagefile.sys','Z:\pagefile.sys 4096 4096',''", r"'C:\'"),
+            r"C:\pagefile.sys 0 0"
+        );
     }
 }

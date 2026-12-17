@@ -73,15 +73,15 @@ fn tune_allocator() {
 }
 
 /// The build's identity (`build.rs` `build_id`), kept in the executable as
-/// `VODKA-BUILD-ID:<id>;` for the release script to check and logged at start.
+/// `BUHLO-BUILD-ID:<id>;` for the release script to check and logged at start.
 #[used]
-static BUILD_ID: &str = concat!("VODKA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
+static BUILD_ID: &str = concat!("BUHLO-BUILD-ID:", env!("BUHLO_BUILD_ID"), ";");
 
 #[derive(Parser)]
 #[command(
-    name = "vodka",
+    name = "buhlo",
     version,
-    about = "VODKA — Run an Xbox Series title natively on Windows"
+    about = "БУХЛО (BUHLO) — Run an Xbox Series title natively on Windows"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -287,6 +287,17 @@ fn main() -> Result<()> {
     // on older CPUs. Leave custom builds targeting a lower baseline alone.
     #[cfg(all(
         target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512dq",
+        target_feature = "avx512vl",
+    ))]
+    {
+        std::hint::black_box("BUHLO-CPU:znver4;");
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(target_feature = "avx512f"),
         target_feature = "avx2",
         target_feature = "bmi1",
         target_feature = "bmi2",
@@ -298,12 +309,15 @@ fn main() -> Result<()> {
         target_feature = "sse4.2",
         target_feature = "cmpxchg16b",
     ))]
-    std::hint::black_box("VODKA-CPU:x86-64-v3;");
+    {
+        std::hint::black_box("BUHLO-CPU:x86-64-v3;");
+        std::hint::black_box("VODKA-CPU:x86-64-v3;");
+    }
     // Logs the whole marker so link-time optimisation cannot drop its text.
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         build = std::hint::black_box(BUILD_ID),
-        "vodka build"
+        "buhlo build"
     );
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
@@ -442,20 +456,20 @@ mod tests {
     #[test]
     fn digest_flags_are_paired() {
         for args in [
-            vec!["vodka", "translate", "--profile", "amd"],
-            vec!["vodka", "translate", "--digests", "out"],
-            vec!["vodka", "translate", "--digests", "out", "--profile", "amd", "--list"],
-            vec!["vodka", "translate", "--digests", "out", "--profile", "amd", "--pipelines"],
-            vec!["vodka", "shader-key", "--require-equal"],
+            vec!["buhlo", "translate", "--profile", "amd"],
+            vec!["buhlo", "translate", "--digests", "out"],
+            vec!["buhlo", "translate", "--digests", "out", "--profile", "amd", "--list"],
+            vec!["buhlo", "translate", "--digests", "out", "--profile", "amd", "--pipelines"],
+            vec!["buhlo", "shader-key", "--require-equal"],
         ] {
             assert!(Cli::try_parse_from(args).is_err());
         }
-        assert!(Cli::try_parse_from(["vodka", "translate", "--digests", "out", "--profile", "amd"]).is_ok());
+        assert!(Cli::try_parse_from(["buhlo", "translate", "--digests", "out", "--profile", "amd"]).is_ok());
     }
 
     #[test]
     fn legacy_translate_dispatch_is_unchanged() {
-        let cli = Cli::try_parse_from(["vodka", "translate", "--list", "--pipelines"]).unwrap();
+        let cli = Cli::try_parse_from(["buhlo", "translate", "--list", "--pipelines"]).unwrap();
         assert!(matches!(cli.command, Command::Translate {
             digests: None, profile: None, list: true, pipelines: true, ..
         }));
@@ -464,17 +478,17 @@ mod tests {
     #[test]
     fn nvprofile_answers_to_nv_profile_too() {
         for name in ["nvprofile", "nv-profile"] {
-            let cli = Cli::try_parse_from(["vodka", name]).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let cli = Cli::try_parse_from(["buhlo", name]).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert!(matches!(cli.command, Command::Nvprofile), "{name}");
-            let help = Cli::try_parse_from(["vodka", name, "--help"]).err().expect("subcommand help");
+            let help = Cli::try_parse_from(["buhlo", name, "--help"]).err().expect("subcommand help");
             assert_eq!(help.kind(), ErrorKind::DisplayHelp, "{name}");
         }
-        assert!(Cli::try_parse_from(["vodka", "nv_profile"]).is_err());
+        assert!(Cli::try_parse_from(["buhlo", "nv_profile"]).is_err());
     }
 
     #[test]
     fn nvprofile_alias_is_visible_in_help() {
-        let help = Cli::try_parse_from(["vodka", "--help"]).err().expect("top-level help");
+        let help = Cli::try_parse_from(["buhlo", "--help"]).err().expect("top-level help");
         assert_eq!(help.kind(), ErrorKind::DisplayHelp);
         let text = help.to_string();
         assert!(text.split_whitespace().any(|word| word == "nvprofile"), "{text}");

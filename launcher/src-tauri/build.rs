@@ -51,11 +51,23 @@ fn main() {
     println!("cargo:rerun-if-changed=icons/icon.ico");
     println!("cargo:rerun-if-changed=icons/icon.png");
     // Release identity checked by scripts/build-release.ps1 (see apps/larp/build.rs).
+    println!("cargo:rerun-if-env-changed=BUHLO_BUILD_ID");
     println!("cargo:rerun-if-env-changed=VODKA_BUILD_ID");
-    let id = env::var("VODKA_BUILD_ID").ok().filter(|v| !v.is_empty());
-    println!("cargo:rustc-env=VODKA_BUILD_ID={}", id.as_deref().unwrap_or("dev"));
+    let id = env::var("BUHLO_BUILD_ID")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| env::var("VODKA_BUILD_ID").ok().filter(|v| !v.is_empty()));
+    let build_id = id.as_deref().unwrap_or("dev");
+    println!("cargo:rustc-env=BUHLO_BUILD_ID={build_id}");
+    println!("cargo:rustc-env=VODKA_BUILD_ID={build_id}");
+    println!("cargo:rerun-if-env-changed=BUHLO_SOURCE_COMMIT");
     println!("cargo:rerun-if-env-changed=VODKA_SOURCE_COMMIT");
-    let commit = env::var("VODKA_SOURCE_COMMIT").unwrap_or_else(|_| "dev".into());
+    let commit = env::var("BUHLO_SOURCE_COMMIT")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| env::var("VODKA_SOURCE_COMMIT").ok().filter(|v| !v.is_empty()))
+        .unwrap_or_else(|| "dev".into());
+    println!("cargo:rustc-env=BUHLO_SOURCE_COMMIT={commit}");
     println!("cargo:rustc-env=VODKA_SOURCE_COMMIT={commit}");
     emit_shipped_shaders();
     tauri_build::build();

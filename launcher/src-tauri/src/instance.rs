@@ -13,7 +13,7 @@ use tauri::{AppHandle, Manager, async_runtime};
 use crate::{process, quick_play, settings};
 
 const RESTART: &str = "--after-update=";
-const RESERVED: &str = "VODKA is restarting after an update. Try again in a moment.";
+const RESERVED: &str = "BUHLO is restarting after an update. Try again in a moment.";
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 // Linux flock survives a concurrent fork until the child reaches exec, even
@@ -86,12 +86,14 @@ pub fn lock_setup(id: &str, root: &Path, config: &crate::Config) -> Result<Optio
 }
 
 fn lock_file(path: &Path) -> Result<File> {
-    Ok(File::options()
+    let file = File::options()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(path)?)
+        .open(path)?;
+    crate::platform::lease::ensure_non_inheritable(&file)?;
+    Ok(file)
 }
 
 fn wait_for(lock: &File) -> Result<()> {
@@ -103,7 +105,7 @@ fn wait_for(lock: &File) -> Result<()> {
                 std::thread::sleep(Duration::from_millis(25));
             }
             Err(TryLockError::WouldBlock) => {
-                bail!("VODKA did not finish starting or restarting. Try again.")
+                bail!("BUHLO did not finish starting or restarting. Try again.")
             }
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
@@ -176,7 +178,7 @@ fn register(
     plugin(owner)?;
     ensure!(
         owner,
-        "VODKA is already running. Open its existing window to continue."
+        "BUHLO is already running. Open its existing window to continue."
     );
     if restart.is_some() {
         fs::remove_file(dir.join("restart"))?;
@@ -241,9 +243,9 @@ fn reserve(dir: &Path, spawn: impl FnOnce(&str) -> Result<()>) -> Result<()> {
 
 pub fn restart(app: &AppHandle, exe: &Path) -> Result<()> {
     reserve(&app.state::<Owner>().dir, |ticket| {
-        process::command(exe)
-            .arg(format!("{RESTART}{ticket}"))
-            .spawn()
+        let mut cmd = process::command(exe);
+        cmd.arg(format!("{RESTART}{ticket}"));
+        crate::platform::lease::spawn_child(&mut cmd)
             .with_context(|| format!("Relaunching {}", exe.display()))?;
         Ok(())
     })
@@ -283,7 +285,7 @@ mod tests {
         let mut config = crate::Config::default();
         // The updater has already moved the old executable aside. A missing
         // fixture also makes it impossible for this test to invoke elevation.
-        config.paths.larp_exe = root.join("vodka.exe");
+        config.paths.larp_exe = root.join("buhlo.exe");
         let pack = other.path().join("shader-replace");
         fs::create_dir(&pack).unwrap();
         let marker = pack.join(".shader-pack-version");

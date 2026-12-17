@@ -39,7 +39,7 @@
 //! short), and the next append writes over it.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -63,6 +63,10 @@ const QUADS_FILE: &str = "quad-pipelines.txt";
 /// The keys of the pipelines actually drawn in earlier runs, a line each, so
 /// the next launch preloads them into RAM during startup (`make::listed`).
 const DRAWN_FILE: &str = "drawn-pipelines.txt";
+/// Maximum number of drawn pipeline keys retained across sessions in
+/// [`DRAWN_FILE`] and preloaded at startup so cross-session PSO preload memory
+/// stays bounded.
+const MAX_DRAWN_KEYS: usize = 32_768;
 
 /// The stages a record names, by their number in it.
 const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
@@ -204,6 +208,9 @@ pub(crate) fn note_drawn(key: &str) {
     }
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
     let noted = noted.get_or_insert_with(Noted::default);
+    if noted.drawn.len() >= MAX_DRAWN_KEYS {
+        return;
+    }
     if noted.drawn.insert(key.to_owned()) {
         noted.fresh_drawn.push(key.to_owned());
     }
@@ -233,6 +240,7 @@ struct Disk {
     shaders_whole: u64,
     quads: HashSet<String>,
     drawn: HashSet<String>,
+    drawn_order: VecDeque<String>,
 }
 
 static DISK: Mutex<Option<Disk>> = Mutex::new(None);
@@ -320,13 +328,15 @@ fn load_disk(dir: &Path) -> io::Result<Disk> {
     let (shaders, shaders_whole) = index_file(&dir.join(SHADERS_FILE), SHADERS_TAG, |body| {
         Some(blake3::hash(body).to_hex()[..16].to_owned())
     })?;
+    let (drawn, drawn_order) = read_keys_capped(&dir.join(DRAWN_FILE), MAX_DRAWN_KEYS);
     Ok(Disk {
         keys,
         whole,
         shaders,
         shaders_whole,
         quads: read_keys(&dir.join(QUADS_FILE)),
-        drawn: read_keys(&dir.join(DRAWN_FILE)),
+        drawn,
+        drawn_order,
     })
 }
 
@@ -372,9 +382,95 @@ fn append_keys(path: &Path, keys: &[String]) -> io::Result<()> {
     out.flush()
 }
 
+fn write_keys<'a>(path: &Path, keys: impl Iterator<Item = &'a str>) -> io::Result<()> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)?;
+    let mut out = BufWriter::new(file);
+    for key in keys {
+        writeln!(out, "{key}")?;
+    }
+    out.flush()
+}
+
+fn rotate_drawn_in_memory(
+    drawn: &mut HashSet<String>,
+    order: &mut VecDeque<String>,
+    new_keys: &[String],
+    cap: usize,
+) -> bool {
+    if cap == 0 {
+        let had = !drawn.is_empty();
+        drawn.clear();
+        order.clear();
+        return had;
+    }
+    let rotated = order.len().saturating_add(new_keys.len()) > cap;
+    for key in new_keys {
+        if drawn.contains(key) {
+            continue;
+        }
+        while order.len() >= cap {
+            if let Some(oldest) = order.pop_front() {
+                drawn.remove(&oldest);
+            }
+        }
+        drawn.insert(key.clone());
+        order.push_back(key.clone());
+    }
+    rotated
+}
+
 fn read_keys(path: &Path) -> HashSet<String> {
     let Ok(file) = std::fs::File::open(path) else { return HashSet::new() };
     read_key_lines(BufReader::new(file))
+}
+
+fn read_keys_capped(path: &Path, cap: usize) -> (HashSet<String>, VecDeque<String>) {
+    let Ok(file) = std::fs::File::open(path) else {
+        return (HashSet::new(), VecDeque::new());
+    };
+    read_key_lines_capped(BufReader::new(file), cap)
+}
+
+fn read_key_lines_capped(mut reader: impl BufRead, cap: usize) -> (HashSet<String>, VecDeque<String>) {
+    if cap == 0 {
+        return (HashSet::new(), VecDeque::new());
+    }
+    const MAX_LINE: usize = 32 + 2 + 1;
+    let mut keys = HashSet::new();
+    let mut order = VecDeque::new();
+    let mut buf = Vec::with_capacity(MAX_LINE);
+    loop {
+        buf.clear();
+        match (&mut reader).take(MAX_LINE as u64).read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(MAX_LINE) => {
+                if !buf.ends_with(b"\n") && reader.skip_until(b'\n').is_err() {
+                    break;
+                }
+                continue;
+            }
+            Ok(_) => {}
+        }
+        let line = buf.strip_suffix(b"\r\n").or_else(|| buf.strip_suffix(b"\n")).unwrap_or(&buf);
+        if line.len() == 32 && line.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            let key = std::str::from_utf8(line).expect("ASCII hex");
+            if !keys.contains(key) {
+                if order.len() >= cap
+                    && let Some(oldest) = order.pop_front()
+                {
+                    keys.remove(&oldest);
+                }
+                let owned = key.to_owned();
+                keys.insert(owned.clone());
+                order.push_back(owned);
+            }
+        }
+    }
+    (keys, order)
 }
 
 // Adapted from hodenbaer #1521 (dd6bfd84), following HailLucifer666 #1090.
@@ -487,11 +583,35 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         }
     }
     if !new_drawn.is_empty() {
-        match append_keys(&dir.join(DRAWN_FILE), &new_drawn) {
-            Ok(()) => disk.drawn.extend(new_drawn),
-            Err(e) => {
-                put_back(Vec::new(), Vec::new(), Vec::new(), new_drawn);
-                return Some(Err(e));
+        let drawn_path = dir.join(DRAWN_FILE);
+        if disk.drawn_order.len().saturating_add(new_drawn.len()) <= MAX_DRAWN_KEYS {
+            match append_keys(&drawn_path, &new_drawn) {
+                Ok(()) => {
+                    let _ = rotate_drawn_in_memory(
+                        &mut disk.drawn,
+                        &mut disk.drawn_order,
+                        &new_drawn,
+                        MAX_DRAWN_KEYS,
+                    );
+                }
+                Err(e) => {
+                    put_back(Vec::new(), Vec::new(), Vec::new(), new_drawn);
+                    return Some(Err(e));
+                }
+            }
+        } else {
+            let mut next_drawn = disk.drawn.clone();
+            let mut next_order = disk.drawn_order.clone();
+            let _ = rotate_drawn_in_memory(&mut next_drawn, &mut next_order, &new_drawn, MAX_DRAWN_KEYS);
+            match write_keys(&drawn_path, next_order.iter().map(String::as_str)) {
+                Ok(()) => {
+                    disk.drawn = next_drawn;
+                    disk.drawn_order = next_order;
+                }
+                Err(e) => {
+                    put_back(Vec::new(), Vec::new(), Vec::new(), new_drawn);
+                    return Some(Err(e));
+                }
             }
         }
     }
@@ -807,10 +927,11 @@ pub(crate) fn quads() -> HashSet<String> {
     read_keys(&dir.join(QUADS_FILE))
 }
 
-/// The keys of the graphics pipelines actually drawn in earlier runs.
+/// The keys of the graphics pipelines actually drawn in earlier runs,
+/// capped to the most recent [`MAX_DRAWN_KEYS`] entries.
 pub(crate) fn drawn() -> HashSet<String> {
     let Some(dir) = super::blobs::dir() else { return HashSet::new() };
-    read_keys(&dir.join(DRAWN_FILE))
+    read_keys_capped(&dir.join(DRAWN_FILE), MAX_DRAWN_KEYS).0
 }
 
 type Shaders = Vec<(&'static str, String)>;
@@ -1365,5 +1486,32 @@ mod tests {
         assert_eq!(std::fs::read(&path)?, expected);
         std::fs::remove_file(path)?;
         std::fs::remove_dir(dir)
+    }
+
+    #[test]
+    fn drawn_pipeline_keys_cap_and_rotate_keeping_most_recent() -> std::io::Result<()> {
+        assert_eq!(MAX_DRAWN_KEYS, 32_768);
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("larp-drawn-cap-{}-{nonce}", std::process::id()));
+        let all: Vec<String> = (0..10u32).map(|i| format!("{i:032x}")).collect();
+        write_keys(&path, all[..6].iter().map(String::as_str))?;
+
+        let (mut set, mut order) = read_keys_capped(&path, 4);
+        assert_eq!(set.len(), 4);
+        assert_eq!(
+            order.iter().cloned().collect::<Vec<_>>(),
+            all[2..6].to_vec()
+        );
+
+        assert!(rotate_drawn_in_memory(&mut set, &mut order, &all[5..10], 4));
+        write_keys(&path, order.iter().map(String::as_str))?;
+        let (reloaded, reloaded_order) = read_keys_capped(&path, 4);
+        std::fs::remove_file(&path)?;
+        assert_eq!(reloaded.len(), 4);
+        assert_eq!(
+            reloaded_order.iter().cloned().collect::<Vec<_>>(),
+            all[6..10].to_vec()
+        );
+        Ok(())
     }
 }

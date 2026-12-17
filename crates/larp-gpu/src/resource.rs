@@ -2589,6 +2589,96 @@ fn resource<'a>(this: This) -> &'a Resource {
     unsafe { &*this.cast::<Resource>() }
 }
 
+/// Whether `this` owns its own committed backing allocation.
+pub(crate) fn is_committed(this: This) -> bool {
+    !this.is_null() && matches!(resource(this).backing, Backing::Committed(_))
+}
+
+static LIVE_RESOURCES: std::sync::RwLock<std::collections::BTreeSet<usize>> =
+    std::sync::RwLock::new(std::collections::BTreeSet::new());
+
+fn register_live_resource(resource: &Resource) {
+    LIVE_RESOURCES
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(std::ptr::from_ref::<Resource>(resource) as usize);
+}
+
+/// Acquires a COM reference on `addr` if it names a live [`Resource`].
+/// Returns `Ok(pinned_addr)` (`0` when `addr == 0` or a synthetic test handle needs
+/// no release on drop) or `Err(())` when the resource has already been released.
+pub(crate) fn try_pin_resource(addr: usize) -> Result<usize, ()> {
+    if addr == 0 {
+        return Ok(0);
+    }
+    let live = LIVE_RESOURCES.read().unwrap_or_else(|e| e.into_inner());
+    if live.contains(&addr) {
+        // SAFETY: `addr` remains allocated while present in `LIVE_RESOURCES` under
+        // `LIVE_RESOURCES.read()`, because `resource_release` removes it under
+        // `LIVE_RESOURCES.write()` inside `release_boxed_held` before freeing `Box<Resource>`.
+        if unsafe { object::add_ref_alive(addr as This) } {
+            return Ok(addr);
+        }
+        return Err(());
+    }
+    #[cfg(test)]
+    if addr < 0x10000 {
+        return Ok(0);
+    }
+    Err(())
+}
+
+pub(crate) fn release(this: This) -> u32 {
+    resource_release(this)
+}
+
+/// Evicts and retires any placed textures created for `[start, end)` when no
+/// live target or addressed title object remains at their address.
+pub(crate) fn release_placed_range(start: u64, end: u64) {
+    if start >= end {
+        return;
+    }
+    let mut retired = Vec::new();
+    let mut invalidated = false;
+    {
+        let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<(u64, [u32; 14])> = map
+            .range((start, [0; 14])..(end, [0; 14]))
+            .map(|(k, _)| *k)
+            .collect();
+        if !keys.is_empty() {
+            let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+            let addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
+            for key in keys {
+                if !targets.contains_key(&key.0) && !addressed.contains_key(&key.0)
+                    && let Some(r) = map.remove(&key)
+                {
+                    retired.push(r);
+                    invalidated = true;
+                }
+            }
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    if invalidated {
+        let mut raw = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
+        let raw_keys: Vec<(u64, [u32; 14])> = raw
+            .range((start, [0; 14])..(end, [0; 14]))
+            .copied()
+            .collect();
+        for k in raw_keys {
+            raw.remove(&k);
+        }
+    }
+    if invalidated {
+        texture_at_cache::invalidate();
+        crate::descriptor::stage::changed(start, end);
+    }
+    for r in retired {
+        crate::host::retire(Held(r as This));
+    }
+}
+
 // The creation methods' own arguments, passed on.
 #[allow(clippy::too_many_arguments)]
 fn hand_out_resource(
@@ -2603,6 +2693,7 @@ fn hand_out_resource(
     out: *mut This,
 ) -> HRESULT {
     let resource = new_resource(desc, heap, heap_flags, backing, state, clear, casts);
+    register_live_resource(&resource);
     // The host copy waits for the texture's first use ([`Hosted`]).
     if desc.dimension != BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
@@ -2659,34 +2750,53 @@ fn new_resource(
 
 impl Drop for Resource {
     fn drop(&mut self) {
+        let self_ptr = std::ptr::from_ref::<Resource>(self) as usize;
+        LIVE_RESOURCES
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self_ptr);
         // Out of the table of textures first: whoever looks at the ones in
         // it does so under its lock.
         if self.desc.dimension != BUFFER {
-            textures().remove(&(std::ptr::from_ref::<Resource>(self) as usize));
-            crate::texevents::object_released(std::ptr::from_ref::<Resource>(self).cast());
+            textures().remove(&self_ptr);
+            let is_placed = self.host.placed.load(std::sync::atomic::Ordering::Relaxed);
+            if is_placed {
+                let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+                let before = map.len();
+                map.retain(|_, &mut r| r != self_ptr);
+                if map.len() != before {
+                    texture_at_cache::invalidate();
+                }
+            }
+            let mut freed_object_at = None;
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
-                if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
+                if targets.get(&at) == Some(&self_ptr) {
                     targets.remove(&at);
                     object_changed(at);
+                    freed_object_at = Some(at);
                 }
             }
             // One the title created at an address ([`ADDRESSED`]; those
             // `texture_at` makes are marked placed).
             if let Backing::Address(at) = self.backing
                 && self.desc.dimension != BUFFER
-                && !self.host.placed.load(std::sync::atomic::Ordering::Relaxed)
+                && !is_placed
             {
                 let mut addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(objects) = addressed.get_mut(&(at as u64)) {
-                    let this = std::ptr::from_ref::<Resource>(self) as usize;
-                    objects.retain(|&o| o != this);
+                    objects.retain(|&o| o != self_ptr);
                     if objects.is_empty() {
                         addressed.remove(&(at as u64));
                         object_changed(at as u64);
+                        freed_object_at = Some(at as u64);
                     }
                 }
+            }
+            crate::texevents::object_released(std::ptr::from_ref::<Resource>(self).cast());
+            if let Some(at) = freed_object_at {
+                release_placed_range(at, at.saturating_add(1));
             }
         }
         let made = self.host.made.take();
@@ -2982,6 +3092,7 @@ fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void,
         visible_nodes: 1,
     };
     let resource = new_resource(desc, DEFAULT, 0, Backing::Handle(handle), COMMON, clear, &[]);
+    register_live_resource(&resource);
     let host = std::sync::Arc::new(HostTexture::at_handle(texture, rest));
     let _ = resource.host.made.set((host, None));
     resource.host.host_written.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -3433,7 +3544,12 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
     )
 }
 extern "system" fn resource_release(this: This) -> u32 {
-    object::release_boxed::<Resource>(this)
+    object::release_boxed_held::<Resource, ()>(this, || {
+        LIVE_RESOURCES
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(this as usize));
+    })
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.

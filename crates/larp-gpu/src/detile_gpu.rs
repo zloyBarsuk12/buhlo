@@ -32,7 +32,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     src |= ((y & 16) != 0 ? y4 : 0) | ((y & 32) != 0 ? y5 : 0);
     src |= ((y & 64) != 0 ? y6 : 0) | ((y & 128) != 0 ? y7 : 0);
     uint dst = y * row_pitch + x * bpe;
-    if (bpe == 8) out_bytes.Store2(dst, tiled.Load2(src));
+    if (bpe == 4) out_bytes.Store(dst, tiled.Load(src));
+    else if (bpe == 8) out_bytes.Store2(dst, tiled.Load2(src));
     else out_bytes.Store4(dst, tiled.Load4(src));
 }
 "#;
@@ -551,18 +552,23 @@ unsafe fn dispatch(list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
 }
 
 /// Only layouts whose addresses the format library can calculate are eligible.
+/// Supports non-XOR 2D textures, 2D arrays, and cubemaps across 4x4 BC (8/16 B)
+/// and uncompressed 1x1 (4/8/16 B) formats whose micro-tile dimensions fit 8 bits.
 /// The caller retains the CPU detile path for every other layout.
 pub(crate) fn supports(layout: &Layout, mip: u32) -> bool {
     let d = &layout.desc;
     let Some(m) = layout.mips.get(mip as usize) else {
         return false;
     };
+    let element_ok = (d.block == 4 && matches!(d.element_bytes, 8 | 16))
+        || (d.block == 1
+            && matches!(d.element_bytes, 4 | 8 | 16)
+            && layout.block[0] <= 256
+            && layout.block[1] <= 256);
     d.dimension == Dimension::Tex2d
-        && d.depth == 1
         && !layout.thick
         && d.samples == 1
-        && d.block == 4
-        && matches!(d.element_bytes, 8 | 16)
+        && element_ok
         && d.swizzle != Swizzle::LINEAR
         && !d.swizzle.xor()
         && layout.addressable()
@@ -824,6 +830,23 @@ mod tests {
     fn supports_only_addressable_large_2d_bc_mips() {
         use Dimension::{Tex2d, Tex3d};
         assert!(supports(&layout(Swizzle::SW_64KB_S, Tex2d, 512, 512, 1), 0));
+        // 2D texture arrays / cubemaps (depth > 1 on Tex2d) and 4/8/16-byte 1x1 formats are also eligible!
+        let array_bc = layout(Swizzle::SW_64KB_S, Tex2d, 512, 512, 6);
+        assert!(supports(&array_bc, 0));
+        let rgba8 = Layout::new(&Desc {
+            dimension: Tex2d,
+            width: 512,
+            height: 512,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        })
+        .unwrap();
+        assert!(supports(&rgba8, 0));
+        assert!(parameters(&rgba8, 0, 2048).is_some());
         for (swizzle, dimension, width, depth, mip) in [
             (Swizzle::SW_64KB_S_X, Tex2d, 512, 1, 0),
             (Swizzle::LINEAR, Tex2d, 512, 1, 0),

@@ -11,6 +11,63 @@ const SHARDS: usize = 16;
 const MIB: usize = 1 << 20;
 const MAX_ENTRIES: usize = 4096;
 const MAX_RECORD_BYTES: usize = 4 * MIB;
+const LOW_AVAIL_RAM_BYTES: u64 = 2560 * (MIB as u64); // 2.5 GiB
+const AVAIL_RAM_CACHE_MS: u64 = 500;
+
+#[cfg(windows)]
+fn host_avail_phys_bytes() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `dwLength` is initialized to the struct size and Windows fills `mem`.
+    (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some(mem.ullAvailPhys)
+}
+
+#[cfg(not(windows))]
+fn host_avail_phys_bytes() -> Option<u64> {
+    None
+}
+
+/// Host available physical RAM in bytes, cached in atomics for 500 ms so block
+/// lookups and admissions incur zero syscalls on the hot path.
+fn avail_phys_bytes() -> Option<u64> {
+    #[cfg(test)]
+    if let Some(override_bytes) = tests::AVAIL_RAM.get() {
+        return Some(override_bytes);
+    }
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    static LAST_CHECK_MS: AtomicU64 = AtomicU64::new(0);
+    static CACHED_BYTES: AtomicU64 = AtomicU64::new(u64::MAX);
+
+    let now_ms = EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 1;
+    let last = LAST_CHECK_MS.load(Relaxed);
+    if last != 0 && now_ms.saturating_sub(last) < AVAIL_RAM_CACHE_MS {
+        let cached = CACHED_BYTES.load(Relaxed);
+        return (cached != u64::MAX).then_some(cached);
+    }
+    if last == 0
+        || LAST_CHECK_MS
+            .compare_exchange(last, now_ms, Relaxed, Relaxed)
+            .is_ok()
+    {
+        let fresh = host_avail_phys_bytes();
+        CACHED_BYTES.store(fresh.unwrap_or(u64::MAX), Relaxed);
+        LAST_CHECK_MS.store(now_ms, Relaxed);
+        return fresh;
+    }
+    let cached = CACHED_BYTES.load(Relaxed);
+    (cached != u64::MAX).then_some(cached)
+}
+
+fn low_available_ram() -> bool {
+    avail_phys_bytes().is_some_and(|avail| avail < LOW_AVAIL_RAM_BYTES)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Source {
@@ -72,6 +129,26 @@ impl Shard {
         self.used += cost;
         self.data.insert(key, (value, false));
     }
+
+    fn trim(&mut self, target: usize, retired: &mut Vec<Arc<Vec<u8>>>) {
+        while self.used > target {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            if let Some((_, referenced)) = self.data.get_mut(&old)
+                && std::mem::take(referenced)
+            {
+                self.order.push_back(old);
+                continue;
+            }
+            if let Some((old, _)) = self.data.remove(&old) {
+                self.used -= old.capacity();
+                if retired.len() < retired.capacity() {
+                    retired.push(old);
+                }
+            }
+        }
+    }
 }
 
 thread_local! {
@@ -90,6 +167,16 @@ fn insert_and_collect(
     debug_assert!(retired.is_empty());
     let _ = retired.try_reserve_exact(MAX_ENTRIES);
     bucket.lock().unwrap_or_else(|e| e.into_inner()).insert(key, decoded.clone(), limit, retired);
+}
+
+fn trim_and_collect(
+    bucket: &Mutex<Shard>,
+    target: usize,
+    retired: &mut Vec<Arc<Vec<u8>>>,
+) {
+    debug_assert!(retired.is_empty());
+    let _ = retired.try_reserve_exact(MAX_ENTRIES);
+    bucket.lock().unwrap_or_else(|e| e.into_inner()).trim(target, retired);
 }
 
 fn allocate_output(
@@ -150,12 +237,16 @@ fn budget() -> usize {
     }
     static BYTES: OnceLock<usize> = OnceLock::new();
     *BYTES.get_or_init(|| {
+        let vcache = crate::modules::placement::has_3d_vcache();
         let mb = std::env::var("LARP_INFLATE_CACHE_MB")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or_else(|| budget_mb(super::total_ram_gib()))
+            .unwrap_or_else(|| {
+                let base = budget_mb(super::total_ram_gib());
+                if vcache && base >= 512 { base + 256 } else { base }
+            })
             .min(2048);
-        tracing::info!(mb, "dstorage: decoded zlib working set");
+        tracing::info!(mb, vcache, "dstorage: decoded zlib working set");
         mb * MIB / SHARDS
     })
 }
@@ -298,8 +389,17 @@ fn lookup_with_limit(request: &Request, limit: usize) -> Lookup {
 impl Miss {
     /// Promote a verified disk hit using the same key, admission limits and
     /// retirement path as a fresh inflate. A failed copy is just a cache miss.
+    /// Under low host free physical RAM (< 2.5 GiB), skip promoting warm disk
+    /// store hits into RAM and opportunistically trim toward 25% of budget.
     pub(super) fn remember_stored(self, bytes: &[u8]) {
         let Some((key, limit)) = self.0 else { return };
+        if low_available_ram() {
+            RETIRED.with_borrow_mut(|retired| {
+                trim_and_collect(shard(&key), limit / 4, retired);
+                retired.clear();
+            });
+            return;
+        }
         let size = key.size as usize;
         let mut data = Vec::new();
         if bytes.len() > size || data.try_reserve_exact(size).is_err() {
@@ -337,9 +437,15 @@ impl Miss {
     }
 
     fn remember(key: Key, limit: usize, data: Vec<u8>) -> Arc<Vec<u8>> {
+        let effective = if low_available_ram() { limit / 4 } else { limit };
         let decoded = Arc::new(data);
         RETIRED.with_borrow_mut(|retired| {
-            insert_and_collect(shard(&key), key, &decoded, limit, retired);
+            let bucket = shard(&key);
+            if effective < limit {
+                trim_and_collect(bucket, effective, retired);
+                retired.clear();
+            }
+            insert_and_collect(bucket, key, &decoded, effective, retired);
             retired.clear();
         });
         decoded
@@ -486,6 +592,7 @@ pub(super) mod tests {
     thread_local! {
         pub(in super::super) static NOTIFIED: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
         pub(in super::super) static LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
+        pub(super) static AVAIL_RAM: Cell<Option<u64>> = const { Cell::new(None) };
     }
 
     fn compressed(len: usize) -> Vec<u8> {
@@ -515,7 +622,9 @@ pub(super) mod tests {
             };
             NOTIFIED.set(None);
             LIMIT.set(Some(limit));
+            AVAIL_RAM.set(Some(8192 * MIB as u64));
             let result = execute(&request, Some(&Destination::Title)).map(drop);
+            AVAIL_RAM.set(None);
             LIMIT.set(None);
             assert_eq!(result, expected, "{key:?} limit={limit}");
             assert_eq!(NOTIFIED.take(), Some((request.destination as usize, size)));
@@ -706,6 +815,7 @@ pub(super) mod tests {
 
     #[test]
     fn stored_result_respects_ram_admission_and_keeps_only_the_verified_prefix() {
+        AVAIL_RAM.set(Some(8192 * MIB as u64));
         let key = Key { size: 16384, ..key(u64::MAX) };
         let cached = || shard(&key).lock().unwrap().get(&key);
         let payload = vec![0x31; key.size as usize - 7];
@@ -717,6 +827,43 @@ pub(super) mod tests {
         let hit = cached().expect("disk hit retained for the next read");
         assert_eq!(hit.as_slice(), payload);
         assert_eq!(hit.capacity(), key.size as usize);
+        AVAIL_RAM.set(None);
+    }
+
+    #[test]
+    fn low_available_ram_skips_stored_promotion_and_trims_toward_quarter_budget() {
+        #[cfg(windows)]
+        assert!(host_avail_phys_bytes().is_some_and(|b| b > 0));
+
+        // Verify Shard::trim reduces cold entries down to 25% of budget while
+        // giving referenced entries a second chance first.
+        let bucket = Mutex::new(Shard::default());
+        let mut retired = Vec::new();
+        let budget = 64;
+        for i in 0..8u64 {
+            let v = Arc::new(vec![i as u8; 8]);
+            insert_and_collect(&bucket, key(10_000 + i), &v, budget, &mut retired);
+            retired.clear();
+        }
+        // Mark one entry hot so cold ones evict first.
+        assert!(bucket.lock().unwrap().get(&key(10_000)).is_some());
+        assert_eq!(bucket.lock().unwrap().used, 64);
+        trim_and_collect(&bucket, budget / 4, &mut retired);
+        retired.clear();
+        {
+            let mut guard = bucket.lock().unwrap();
+            assert_eq!(guard.used, 16);
+            assert!(guard.get(&key(10_000)).is_some());
+        }
+
+        // Under < 2.5 GiB free physical RAM, warm disk-store hits must not enter the cache.
+        AVAIL_RAM.set(Some(1024 * MIB as u64));
+        assert!(low_available_ram());
+        let low_key = Key { size: 16384, ..key(u64::MAX - 17) };
+        let payload = vec![0x44; low_key.size as usize];
+        Miss(Some((low_key, MIB))).remember_stored(&payload);
+        assert!(shard(&low_key).lock().unwrap().get(&low_key).is_none());
+        AVAIL_RAM.set(None);
     }
 
     #[test]
@@ -1048,12 +1195,15 @@ pub(super) mod tests {
     #[test]
     fn repeated_decode_matches_bytes_and_never_reuses_a_mutated_memory_source() {
         fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry<'_>, HRESULT>> {
-            match lookup_with_limit(request, limit) {
+            AVAIL_RAM.set(Some(8192 * MIB as u64));
+            let res = match lookup_with_limit(request, limit) {
                 Lookup::Hit(bytes) => Some(Ok(Entry::Decoded(bytes))),
                 Lookup::Miss(miss) => Some(super::super::unpacked_source(request, 0)
                     .and_then(|source| miss.serve(request, source))),
                 Lookup::Direct => None,
-            }
+            };
+            AVAIL_RAM.set(None);
+            res
         }
 
         // Two equal-size compressed streams at the same address, shorter than

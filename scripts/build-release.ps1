@@ -1,13 +1,12 @@
 <#
 .SYNOPSIS
-Builds and packages the portable Windows x64 release (vodka.exe and vodka-launcher.exe).
+Builds and packages the portable Windows x64 release (buhlo.exe and buhlo-launcher.exe).
 .DESCRIPTION
 Both programs are built from the current checkout with a fresh build ID (commit + time) that is
 compiled into them (apps/larp/build.rs, launcher/src-tauri/build.rs). Before and after zipping,
 the script checks that both executables carry that ID, so an executable left over from an
-earlier build or another target folder can never be packaged (v0.4.14 shipped a stale
-vodka.exe that way). It also refuses a checkout with uncommitted changes and versions that
-disagree between the launcher manifests and CHANGELOG.md.
+earlier build or another target folder can never be packaged. It also refuses a checkout with
+uncommitted changes and versions that disagree between the launcher manifests and CHANGELOG.md.
 .PARAMETER TargetDir
 Cargo output directory. Defaults to CARGO_TARGET_DIR, then the checkout's target directory.
 The launcher is built into <TargetDir>\launcher.
@@ -17,7 +16,7 @@ of this script.
 .PARAMETER SkipInstaller
 Builds only portable packages and removes any previous installer from dist.
 .PARAMETER WithLinux
-Also package vodka-linux-x86_64.tar.gz for Wine or Proton using Python 3.10+ on PATH.
+Also package buhlo-linux-x86_64.tar.gz for Wine or Proton using Python 3.10+ on PATH.
 Omitting this switch removes any previous Linux archive from dist.
 .PARAMETER LinuxLauncher
 Path to the native x86-64 Tauri launcher from a trusted Linux build of this commit.
@@ -29,7 +28,7 @@ With -SkipBuild the staged Windows executables provide the identity.
 .PARAMETER AllowDirty
 Packages a checkout with uncommitted changes, including untracked files (test builds only).
 .EXAMPLE
-.\scripts\build-release.ps1 -TargetDir F:\DevCaches\vodka-fat
+.\scripts\build-release.ps1 -TargetDir F:\DevCaches\buhlo-fat
 #>
 [CmdletBinding()]
 param(
@@ -37,6 +36,7 @@ param(
     [switch]$SkipBuild,
     [switch]$SkipInstaller,
     [switch]$WithLinux,
+    [switch]$WithZnver4,
     [string]$LinuxLauncher,
     [string]$LinuxLauncherSha256,
     [string]$BuildId,
@@ -106,10 +106,10 @@ function Find-Makensis {
     throw 'NSIS makensis.exe could not be found. Install NSIS, set MAKENSIS, or pass -SkipInstaller.'
 }
 
-# The build IDs (`VODKA-BUILD-ID:<commit12>-<yyyyMMddHHmmss>;`) found in an executable's bytes.
+# The build IDs (`BUHLO-BUILD-ID:<commit12>-<yyyyMMddHHmmss>;`) found in an executable's bytes.
 function Get-BuildIds([byte[]]$Bytes) {
     $text = [Text.Encoding]::GetEncoding(28591).GetString($Bytes)
-    @([regex]::Matches($text, 'VODKA-BUILD-ID:([0-9a-f]{12}-\d{14});') | ForEach-Object { $_.Groups[1].Value } |
+    @([regex]::Matches($text, 'BUHLO-BUILD-ID:([0-9a-f]{12}-\d{14});') | ForEach-Object { $_.Groups[1].Value } |
         Select-Object -Unique)
 }
 
@@ -225,11 +225,14 @@ if ($WithLinux) {
     }
 }
 
-$exe = Join-Path $TargetDir "$targetTriple\release\vodka.exe"
+$exe = Join-Path $TargetDir "$targetTriple\release\buhlo.exe"
+$znver4TargetDir = Join-Path $TargetDir 'znver4'
+$znver4Exe = Join-Path $znver4TargetDir "$targetTriple\release\buhlo.exe"
 $launcherExe = Join-Path $launcherTargetDir 'release\larp-launcher.exe'
 
 if ($SkipBuild) {
-    foreach ($path in @($exe, $launcherExe)) {
+    $requiredExes = if ($WithZnver4) { @($exe, $znver4Exe, $launcherExe) } else { @($exe, $launcherExe) }
+    foreach ($path in $requiredExes) {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
             throw "Release executable missing at '$path'. Run the script without -SkipBuild first."
         }
@@ -273,7 +276,7 @@ if ($SkipBuild) {
     Invoke-Build $launcherDir @{ COREPACK_ENABLE_AUTO_PIN = '0' } { & $pnpm[0] @pnpmArgs install --frozen-lockfile }
     Invoke-Build $launcherDir @{ COREPACK_ENABLE_AUTO_PIN = '0' } { & $pnpm[0] @pnpmArgs run build }
 
-    # vodka.exe: fat LTO and one codegen unit, as the published builds are.
+    # buhlo.exe: fat LTO and one codegen unit, as the published builds are.
     Invoke-Build $repo @{
         DXC = $dxc
         RUSTFLAGS = '-C target-cpu=x86-64-v3'
@@ -281,20 +284,39 @@ if ($SkipBuild) {
         CARGO_TARGET_DIR = $TargetDir
         CARGO_PROFILE_RELEASE_LTO = 'fat'
         CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
+        BUHLO_BUILD_ID = $buildId
         VODKA_BUILD_ID = $buildId
     } { cargo build --release --locked -p larp --target $targetTriple }
+
+    if ($WithZnver4) {
+        # Dedicated Zen 4 (Ryzen 7 7800X3D) + Blackwell (RTX 5080) fat-LTO build.
+        Invoke-Build $repo @{
+            DXC = $dxc
+            RUSTFLAGS = '-C target-cpu=znver4'
+            CARGO_ENCODED_RUSTFLAGS = $null
+            CARGO_TARGET_DIR = $znver4TargetDir
+            CARGO_PROFILE_RELEASE_LTO = 'fat'
+            CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
+            BUHLO_BUILD_ID = $buildId
+            VODKA_BUILD_ID = $buildId
+        } { cargo build --release --locked -p larp --target $targetTriple }
+    }
 
     # Embed the web UI built above.
     Invoke-Build (Join-Path $launcherDir 'src-tauri') @{
         RUSTFLAGS = $null
         CARGO_ENCODED_RUSTFLAGS = $null
         CARGO_TARGET_DIR = $launcherTargetDir
+        BUHLO_BUILD_ID = $buildId
         VODKA_BUILD_ID = $buildId
     } { cargo build --release --locked }
 }
 
-Assert-BuildId 'vodka.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
-Assert-BuildId 'vodka-launcher.exe' ([IO.File]::ReadAllBytes($launcherExe)) $buildId
+Assert-BuildId 'buhlo.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
+if ($WithZnver4) {
+    Assert-BuildId 'buhlo.exe (znver4)' ([IO.File]::ReadAllBytes($znver4Exe)) $buildId
+}
+Assert-BuildId 'buhlo-launcher.exe' ([IO.File]::ReadAllBytes($launcherExe)) $buildId
 
 # build.rs writes shader output below the checkout, independent of CARGO_TARGET_DIR.
 $shaderSource = Join-Path $repo 'shaders\replace'
@@ -361,17 +383,18 @@ foreach ($source in $sources) {
     }
 }
 
-$package = 'vodka-win64'
+$package = 'buhlo-win64'
 $zipName = "$package.zip"
-$setupName = 'VODKA-Setup.exe'
-$linuxName = 'vodka-linux-x86_64.tar.gz'
+$znver4ZipName = 'buhlo-7800x3d-rtx5080-win64.zip'
+$setupName = 'BUHLO-Setup.exe'
+$linuxName = 'buhlo-linux-x86_64.tar.gz'
 $dist = Join-Path $repo 'dist'
 $release = Join-Path $dist $package
 $stage = Join-Path $dist ('.release-' + [guid]::NewGuid().ToString('N') + '.part')
 $payload = Join-Path $stage $package
 $backup = Join-Path $stage 'previous'
 
-$rootFiles = @('vodka.exe', 'vodka-launcher.exe', 'LICENSE', 'README.md', 'CHANGELOG.md')
+$rootFiles = @('buhlo.exe', 'buhlo-launcher.exe', 'LICENSE', 'README.md', 'CHANGELOG.md')
 $subfolders = @{
     'linux' = '^((setup|run|common)\.sh|README\.md)$'
     'scripts' = '^get-runtimes\.ps1$'
@@ -431,8 +454,8 @@ try {
     foreach ($folder in $subfolders.Keys) {
         New-Item -ItemType Directory -Path (Join-Path $payload $folder) | Out-Null
     }
-    Copy-Item -LiteralPath $exe -Destination (Join-Path $payload 'vodka.exe')
-    Copy-Item -LiteralPath $launcherExe -Destination (Join-Path $payload 'vodka-launcher.exe')
+    Copy-Item -LiteralPath $exe -Destination (Join-Path $payload 'buhlo.exe')
+    Copy-Item -LiteralPath $launcherExe -Destination (Join-Path $payload 'buhlo-launcher.exe')
     foreach ($name in $copies.Keys) {
         Copy-Item -LiteralPath (Join-Path $repo $copies[$name]) -Destination (Join-Path $payload $name)
     }
@@ -446,7 +469,7 @@ try {
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Join-Path $stage $zipName
-    $entryNames = @('vodka.exe', 'vodka-launcher.exe') + @($copies.Keys) +
+    $entryNames = @('buhlo.exe', 'buhlo-launcher.exe') + @($copies.Keys) +
         @($shaderFiles.Keys | ForEach-Object { "shader-replace/$_" })
     $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
     try {
@@ -465,7 +488,7 @@ try {
         foreach ($entry in $archive.Entries) { $entries[$entry.FullName] = $entry }
         $missing = @($entryNames | Where-Object { -not $entries.ContainsKey($_) })
         if ($missing) { throw "The zip is missing: $($missing -join ', ')." }
-        foreach ($name in @('vodka.exe', 'vodka-launcher.exe')) {
+        foreach ($name in @('buhlo.exe', 'buhlo-launcher.exe')) {
             $memory = New-Object IO.MemoryStream
             $stream = $entries[$name].Open()
             try { $stream.CopyTo($memory) } finally { $stream.Dispose() }
@@ -478,6 +501,34 @@ try {
     $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
     $sumLines = New-Object System.Collections.Generic.List[string]
     $sumLines.Add("$hash  $zipName")
+
+    $znver4Zip = $null
+    if ($WithZnver4) {
+        $znver4Zip = Join-Path $stage $znver4ZipName
+        $zArchive = [IO.Compression.ZipFile]::Open($znver4Zip, [IO.Compression.ZipArchiveMode]::Create)
+        try {
+            foreach ($entryName in $entryNames) {
+                $srcPath = if ($entryName -eq 'buhlo.exe') { $znver4Exe } else { (Join-Path $payload $entryName) }
+                [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                    $zArchive, $srcPath, $entryName, [IO.Compression.CompressionLevel]::Optimal)
+            }
+        } finally {
+            $zArchive.Dispose()
+        }
+        $zCheck = [IO.Compression.ZipFile]::OpenRead($znver4Zip)
+        try {
+            foreach ($name in @('buhlo.exe', 'buhlo-launcher.exe')) {
+                $memory = New-Object IO.MemoryStream
+                $stream = $zCheck.GetEntry($name).Open()
+                try { $stream.CopyTo($memory) } finally { $stream.Dispose() }
+                Assert-BuildId "zipped znver4 $name" $memory.ToArray() $buildId
+            }
+        } finally {
+            $zCheck.Dispose()
+        }
+        $zHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $znver4Zip).Hash.ToLowerInvariant()
+        $sumLines.Add("$zHash  $znver4ZipName")
+    }
 
     $setup = $null
     if ($makensis) {
@@ -527,12 +578,16 @@ try {
         # folder or zip appears. File.Delete is a no-op when no installer exists.
         if ($SkipInstaller) { [IO.File]::Delete((Join-Path $dist $setupName)) }
         if (-not $WithLinux) { [IO.File]::Delete((Join-Path $dist $linuxName)) }
+        if (-not $WithZnver4) { [IO.File]::Delete((Join-Path $dist $znver4ZipName)) }
         [IO.Directory]::Move($payload, $release)
     } catch {
         if (Test-Path -LiteralPath $backup) { [IO.Directory]::Move($backup, $release) }
         throw
     }
     Move-Item -LiteralPath $zip -Destination (Join-Path $dist $zipName) -Force
+    if ($znver4Zip) {
+        Move-Item -LiteralPath $znver4Zip -Destination (Join-Path $dist $znver4ZipName) -Force
+    }
     if ($setup) {
         Move-Item -LiteralPath $setup -Destination (Join-Path $dist $setupName) -Force
     }
@@ -552,6 +607,7 @@ try {
     }
 }
 
+$znver4Note = if ($WithZnver4) { ", $(Join-Path $dist $znver4ZipName)" } else { '' }
 $installerNote = if ($makensis) { ", $(Join-Path $dist $setupName)" } else { '' }
 $linuxNote = if ($WithLinux) { ", $(Join-Path $dist $linuxName)" } else { '' }
-Write-Host "Wrote $(Join-Path $dist $zipName)$installerNote$linuxNote and SHA256SUMS.txt: v$version, build $buildId ($($shaderFiles.Count) shader files)."
+Write-Host "Wrote $(Join-Path $dist $zipName)$znver4Note$installerNote$linuxNote and SHA256SUMS.txt: v$version, build $buildId ($($shaderFiles.Count) shader files)."

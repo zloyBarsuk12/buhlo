@@ -9,9 +9,16 @@
 
 use std::cell::RefCell;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::This;
 use crate::host::FastMap;
+
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn invalidate() {
+    GENERATION.fetch_add(1, Ordering::Release);
+}
 
 fn requested(raw: Option<&str>) -> bool {
     raw.is_some_and(|raw| {
@@ -29,7 +36,7 @@ type Entries = FastMap<(u64, [u32; 14]), This>;
 const LIMIT: usize = 16_384;
 
 thread_local! {
-    static LOCAL: RefCell<Entries> = RefCell::new(Entries::default());
+    static LOCAL: RefCell<(u64, Entries)> = RefCell::new((0, Entries::default()));
 }
 
 pub(super) fn lookup(
@@ -37,20 +44,31 @@ pub(super) fn lookup(
     key: &[u32; 14],
     table: impl FnOnce(u64, &[u32; 14]) -> Option<This>,
 ) -> Option<This> {
+    let generation = GENERATION.load(Ordering::Acquire);
     // If thread-local storage is being torn down, use the shared table alone.
-    if let Ok(Some(found)) = LOCAL.try_with(|map| map.borrow().get(&(address, *key)).copied()) {
+    if let Ok(Some(found)) = LOCAL.try_with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.0 != generation {
+            cache.1.clear();
+            cache.0 = generation;
+            return None;
+        }
+        cache.1.get(&(address, *key)).copied()
+    }) {
         return Some(found);
     }
     // Drop the borrow before going through the driver and creation callbacks.
     // Publish only once all initialization under the table lock has finished.
     let found = table(address, key)?;
     if !found.is_null() {
-        let _ = LOCAL.try_with(|map| {
-            let mut map = map.borrow_mut();
-            if map.len() >= LIMIT {
-                map.clear();
+        let _ = LOCAL.try_with(|cache| {
+            let mut cache = cache.borrow_mut();
+            let now = GENERATION.load(Ordering::Acquire);
+            if cache.0 != now || cache.1.len() >= LIMIT {
+                cache.1.clear();
+                cache.0 = now;
             }
-            map.insert((address, *key), found);
+            cache.1.insert((address, *key), found);
         });
     }
     Some(found)
@@ -120,9 +138,9 @@ mod tests {
             for addr in 3..=LIMIT as u64 {
                 assert_eq!(lookup(addr, &key, |_, _| Some(id)), Some(id));
             }
-            LOCAL.with(|map| assert_eq!(map.borrow().len(), LIMIT));
+            LOCAL.with(|map| assert_eq!(map.borrow().1.len(), LIMIT));
             assert_eq!(lookup(0, &key, |_, _| Some(id)), Some(id));
-            LOCAL.with(|map| assert_eq!(map.borrow().len(), 1));
+            LOCAL.with(|map| assert_eq!(map.borrow().1.len(), 1));
             assert_eq!(lookup(1, &key, |_, _| None), None);
         })
         .join()

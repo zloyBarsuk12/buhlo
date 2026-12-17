@@ -16,6 +16,7 @@ fn main() {
         .include("d3d12ma")
         .file("d3d12ma/D3D12MemAlloc.cpp")
         .file("d3d12ma/shim.cpp")
+        .opt_level(3)
         .warnings(false);
     // The shim catches what its counts throw (`d3d12ma/shim.cpp`); without
     // `/EHsc` MSVC catches it but runs no destructor on the way, so a lock

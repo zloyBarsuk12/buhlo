@@ -2,7 +2,7 @@
 .SYNOPSIS
 Downloads and verifies the Windows x64 runtimes from their publishers.
 .PARAMETER Destination
-Directory containing vodka.exe. Defaults to the parent of the scripts directory.
+Directory containing buhlo.exe. Defaults to the parent of the scripts directory.
 .PARAMETER Components
 Runtimes to install as an array or comma-separated list.
 Defaults to D3D12, DLSS, Streamline, MFG, FSR, XeSS, and SDL3.
@@ -45,6 +45,7 @@ $runtimes = @{
         Label = 'Microsoft Direct3D 12 Agility SDK 1.620.2'
         Folder = 'D3D12'
         Signer = 'Microsoft Corporation'
+        SignerPattern = '^Microsoft Corporation$'
         Archive = 'https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/1.620.2/microsoft.direct3d.d3d12.1.620.2.nupkg'
         ArchiveSha256 = '70489669C2BBEAF318B62D72B0AC3E753D521387BFC848C9763791C4E920BFCC'
         Files = @(
@@ -130,6 +131,7 @@ $runtimes = @{
         Label = 'AMD FidelityFX SDK 2.4.0'
         Folder = 'fsr'
         Signer = 'Advanced Micro Devices'
+        SignerPattern = '^Advanced Micro Devices(,? Inc\.?)?$'
         Base = $fsr
         Files = @(
             (New-RuntimeFile 'amd_fidelityfx_loader_dx12.dll' 'E2191D3C0828BE45EB8AFFD4E3EC0378F2293ADC345B772A7170EDCF3B021ECB' 'signedbin/amd_fidelityfx_loader_dx12.dll')
@@ -162,8 +164,35 @@ $runtimes = @{
     }
 }
 
+function Assert-Authenticode {
+    param([string]$Path, [string]$Signer, [string]$SignerPattern)
+
+    $signature = Get-AuthenticodeSignature -LiteralPath $Path
+    $cert = $signature.SignerCertificate
+    $simpleName = if ($cert -and ($cert -is [Security.Cryptography.X509Certificates.X509Certificate2] -or
+        $null -ne $cert.PSObject.Methods['GetNameInfo'])) {
+        $cert.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+    } else {
+        $null
+    }
+    $pattern = if ($SignerPattern) {
+        $SignerPattern
+    } else {
+        switch ($Signer) {
+            'Advanced Micro Devices' { '^Advanced Micro Devices(,? Inc\.?)?$' }
+            'Microsoft Corporation' { '^Microsoft Corporation$' }
+            'NVIDIA Corporation' { '^NVIDIA Corporation$' }
+            'Intel Corporation' { '^Intel Corporation$' }
+            default { '^' + [regex]::Escape($Signer) + '$' }
+        }
+    }
+    if ($signature.Status -ne 'Valid' -or [string]::IsNullOrWhiteSpace($simpleName) -or $simpleName -notmatch $pattern) {
+        return "expected a valid Authenticode signature from $Signer (status: $($signature.Status))"
+    }
+}
+
 function Get-VerificationError {
-    param([string]$Path, [string]$Sha256, [string]$Signer)
+    param([string]$Path, [string]$Sha256, [string]$Signer, [string]$SignerPattern)
 
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return 'file is missing' }
     # Windows PowerShell can lose Get-FileHash when PowerShell 7 modules take precedence.
@@ -178,11 +207,7 @@ function Get-VerificationError {
     }
     if ($actual -ne $Sha256) { return "SHA-256 is $actual, expected $Sha256" }
     if ($Signer -and [IO.Path]::GetExtension($Path) -eq '.dll') {
-        $signature = Get-AuthenticodeSignature -LiteralPath $Path
-        if ($signature.Status -ne 'Valid' -or
-            $signature.SignerCertificate.Subject -notmatch ('^CN=' + [regex]::Escape($Signer) + '(,|$)')) {
-            return "expected a valid Authenticode signature from $Signer (status: $($signature.Status))"
-        }
+        return Assert-Authenticode -Path $Path -Signer $Signer -SignerPattern $SignerPattern
     }
 }
 
@@ -230,7 +255,7 @@ try {
         $runtime = $runtimes[$component]
         $folder = if ($runtime.Folder) { Join-Path $Destination $runtime.Folder } else { $Destination }
         $missing = @($runtime.Files | Where-Object {
-            Get-VerificationError (Join-Path $folder $_.Name) $_.Sha256 $runtime.Signer
+            Get-VerificationError (Join-Path $folder $_.Name) $_.Sha256 $runtime.Signer $runtime.SignerPattern
         })
         if ($missing.Count -eq 0) {
             Write-Host "$($runtime.Label) is already verified in '$folder'."
@@ -262,7 +287,7 @@ try {
                 } else {
                     Save-UpstreamFile "$($runtime.Base)/$($file.Source)" $stagedFile
                 }
-                $problem = Get-VerificationError $stagedFile $file.Sha256 $runtime.Signer
+                $problem = Get-VerificationError $stagedFile $file.Sha256 $runtime.Signer $runtime.SignerPattern
                 if ($problem) { throw "$($file.Name) failed verification: $problem." }
             }
 

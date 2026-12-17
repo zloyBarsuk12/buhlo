@@ -23,16 +23,16 @@ pub(crate) fn run_nvprofile_elevated(exe: &Path, root: &Path) -> bool {
         ps_single_quote(&exe.to_string_lossy()),
         ps_single_quote(&root.to_string_lossy()),
     );
-    command("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            &script,
-        ])
-        .status()
+    let mut cmd = command("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        &script,
+    ]);
+    super::lease::spawn_status(&mut cmd)
         .is_ok_and(|s| s.success() || s.code() == Some(3))
 }
 
@@ -46,14 +46,14 @@ pub(crate) fn nvprofile_probe(gpu: Option<&str>, exe: &Path, root: &Path) -> Opt
 }
 
 /// Silently ensures the NVIDIA driver shader-heap profile is registered for
-/// `vodka.exe` before launching Play; prompts UAC once only when exit code 2
+/// `buhlo.exe` before launching Play; prompts UAC once only when exit code 2
 /// indicates the profile needs administrator privileges to be created/updated.
 pub(crate) fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
     let Some(mut probe) = nvprofile_probe(crate::hardware::detect().gpu.as_deref(), exe, root)
     else {
         return;
     };
-    let Ok(status) = probe.status() else {
+    let Ok(status) = super::lease::spawn_status(&mut probe) else {
         return;
     };
     if status.code() == Some(2) {

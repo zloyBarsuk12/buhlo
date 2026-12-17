@@ -87,7 +87,7 @@ function saveConfig(flashLabel?: string, edit?: ConfigEdit, retryEdit?: () => Pr
     .catch(error => {
       // Paths and runners require their own validation and follow-up effects.
       // Retry ordinary changes against the latest config, never the old snapshot.
-      const retry = edit ? retryEdit : () => saveConfig(flashLabel ?? t('Settings')).catch(() => undefined)
+      const retry = retryEdit ?? (() => saveConfig(flashLabel ?? t('Settings')).catch(() => undefined))
       reportSaveFailure(error, retry)
     })
     .finally(() => {

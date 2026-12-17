@@ -1036,12 +1036,16 @@ pub(crate) fn take(start: usize, len: usize) -> bool {
 /// The taken buffer at `start` is no longer the GPU's (its release, or a
 /// creation that failed). False if none was taken there.
 pub(crate) fn untake(start: usize) -> bool {
-    let mut owned = OWNED.write();
-    let Some(end) = owned.remove_taken(start) else { return false };
-    TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).remove(&start);
-    TAKEN_NOW[0].fetch_sub(1, Relaxed);
-    TAKEN_NOW[1].fetch_sub((end - start) as u64, Relaxed);
-    OWNED.fast.publish(&owned);
+    let end = {
+        let mut owned = OWNED.write();
+        let Some(end) = owned.remove_taken(start) else { return false };
+        TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).remove(&start);
+        TAKEN_NOW[0].fetch_sub(1, Relaxed);
+        TAKEN_NOW[1].fetch_sub((end - start) as u64, Relaxed);
+        OWNED.fast.publish(&owned);
+        end
+    };
+    crate::rt::prune_slots_range(start as u64, end as u64);
     true
 }
 
@@ -1431,6 +1435,50 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     }
     publish_exec_read(&EXEC_READ_FAST, &regions);
     publish_graphics_heap(&GRAPHICS_HEAP_FAST, &regions);
+}
+
+/// Removes any reservation starting at `base` from [`REGIONS`] and [`OWNED`],
+/// recomputing fast bounds and snapshots.
+pub fn unreserved(base: usize) {
+    let mut freed_owned_end = None;
+    {
+        let mut owned = OWNED.write();
+        if let Some((end, owner)) = owned.map.remove(&base) {
+            if owner == Owner::Taken {
+                TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).remove(&base);
+                TAKEN_NOW[0].fetch_sub(1, Relaxed);
+                TAKEN_NOW[1].fetch_sub((end - base) as u64, Relaxed);
+            }
+            owned.recompute_bounds();
+            OWNED.fast.publish(&owned);
+            freed_owned_end = Some(end);
+        }
+    }
+    let mut freed_region_end = None;
+    {
+        let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
+        let before = regions.len();
+        regions.retain(|r| {
+            if r.base == base {
+                freed_region_end = Some(
+                    freed_region_end
+                        .unwrap_or(0usize)
+                        .max(r.base.saturating_add(r.len)),
+                );
+                false
+            } else {
+                true
+            }
+        });
+        if regions.len() != before {
+            publish_exec_read(&EXEC_READ_FAST, &regions);
+            publish_graphics_heap(&GRAPHICS_HEAP_FAST, &regions);
+        }
+    }
+    let max_end = freed_owned_end.into_iter().chain(freed_region_end).max();
+    if let Some(end) = max_end {
+        crate::rt::prune_slots_range(base as u64, end as u64);
+    }
 }
 
 fn smallest(regions: &[Region], at: usize) -> Option<&Region> {
@@ -2769,5 +2817,24 @@ mod tests {
                 old_dt.as_secs_f64() / new_dt.as_secs_f64(),
             );
         }
+    }
+
+    #[test]
+    fn unreserved_removes_region_and_owned_entries_and_republishes_snapshots() {
+        const TEST_BASE: usize = 0x7777_0000_0000;
+        const TEST_LEN: usize = 0x0010_0000;
+        reserved(TEST_BASE, TEST_LEN, 0x1000, GRAPHICS_HEAP, GPU_EXECUTE_READ | 0x404, false);
+        assert!(in_graphics_heap(TEST_BASE, TEST_BASE + 0x1000));
+        assert!(in_execute_read(TEST_BASE, 0x1000));
+        assert!(take(TEST_BASE, TEST_LEN));
+        assert!(owned(TEST_BASE, 0x1000));
+        assert!(in_taken(TEST_BASE, 0x1000));
+
+        unreserved(TEST_BASE);
+
+        assert!(!owned(TEST_BASE, 0x1000));
+        assert!(!in_taken(TEST_BASE, 0x1000));
+        assert!(!in_graphics_heap(TEST_BASE, TEST_BASE + 0x1000));
+        assert!(!in_execute_read(TEST_BASE, 0x1000));
     }
 }

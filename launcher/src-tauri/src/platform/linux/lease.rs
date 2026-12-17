@@ -16,6 +16,14 @@ use std::{
 
 pub(crate) fn configure(_: &mut OpenOptions) {}
 
+pub(crate) fn ensure_non_inheritable(_: &File) -> io::Result<()> {
+    Ok(())
+}
+
+pub(crate) fn spawn_child(command: &mut Command) -> io::Result<Child> {
+    command.spawn()
+}
+
 pub(crate) fn busy(_: &io::Error) -> bool {
     false
 }

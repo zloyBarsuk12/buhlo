@@ -3,7 +3,7 @@ import { createContext, Script } from 'node:vm'
 import test from 'node:test'
 import ts from 'typescript'
 import { launcherScript, statements } from './launcher-source.mjs'
-import { fovSlider, friendlyDescriptions, hdrSliderFields, percentageKeys, segmentedTitleControls, titleSwitchOff } from '../src/controls.ts'
+import { fovSlider, friendlyDescriptions, hdrSliderFields, launchFields, percentageKeys, segmentedTitleControls, titleSwitchOff } from '../src/controls.ts'
 import { vendor } from '../src/runtimePlan.ts'
 
 // Evaluate the real launcher handlers without booting Tauri (same pattern as rollback.test.mjs).
@@ -377,4 +377,48 @@ test('Frame Warp is an NVIDIA switch that can always be turned off', () => {
       assert.equal(app.getFieldDimState('frame_warp_reach').disabled, true)
     }
   }
+})
+
+test('numeric launch inputs clamp out-of-range values and failed saves roll back state.config.launch', async () => {
+  const fnNames = ['handleLaunchInput', 'setLaunchOptionValue', 'launchChoiceLabel']
+  const fns = statements.filter(node => ts.isFunctionDeclaration(node) && fnNames.includes(node.name?.text))
+  assert.equal(fns.length, fnNames.length)
+  const launch = { mipBias: -0.5, dstorageCacheGb: null, streamBudget: null, cardBudget: null, keptMipsMb: null }
+  let failSave = false
+  let refreshed = 0
+  const ctx = {
+    config: { launch }, launchFields, HTMLInputElement: class {},
+    getLanguage: () => 'en', t: String, formatChoiceLabel: String,
+    saveConfig: async () => { if (failSave) throw new Error('disk full') },
+    refreshSettingsViewPreservingFocus() { refreshed++ },
+  }
+  new Script(launcherScript(fns.map(n => n.getText()).join('\n'))).runInNewContext(ctx)
+  const enter = (key, raw) => {
+    const el = Object.assign(new ctx.HTMLInputElement(), {
+      type: 'number', value: String(raw), valueAsNumber: raw === '' ? NaN : Number(raw), reportValidity: () => true,
+    })
+    ctx.handleLaunchInput(el, key)
+    return el
+  }
+
+  for (const [key, low, min, high, max] of [
+    ['mipBias', -10, -3, 9.5, 3],
+    ['dstorageCacheGb', 0, 1, 999, 64],
+    ['streamBudget', 64, 256, 100000, 65536],
+    ['cardBudget', 128, 512, 100000, 65536],
+    ['keptMipsMb', -5, 0, 99999, 16384],
+  ]) {
+    assert.equal(enter(key, low).value, String(min), key)
+    assert.equal(launch[key], min, key)
+    assert.equal(enter(key, high).value, String(max), key)
+    assert.equal(launch[key], max, key)
+  }
+
+  // Failed saveConfig() restores previous state.config.launch[key] and refreshes UI.
+  failSave = true
+  const beforeRefreshes = refreshed
+  ctx.setLaunchOptionValue('mipBias', -2)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(launch.mipBias, 3)
+  assert.ok(refreshed >= beforeRefreshes + 2)
 })

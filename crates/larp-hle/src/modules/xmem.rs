@@ -418,16 +418,55 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
     }
 }
 
+/// Over-allocated 32-bit reservations (`aligned_user_addr -> reservation_base`)
+/// when `XMemAllocDefault(..., ALLOC_32BIT)` requests an alignment > 64 KiB.
+static ALLOC_32BIT_BASES: LazyLock<Mutex<HashMap<usize, usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 /// The system allocator behind [`XMemAlloc`].
 pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
     if attributes & ALLOC_32BIT != 0 {
-        return XMemVirtualAlloc(
+        let align = 1usize << (attributes >> ALIGNMENT_SHIFT & 0x1f).max(4);
+        if align <= PAGE {
+            return XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                size,
+                MEM_RESERVE | MEM_COMMIT,
+                GRAPHICS | ADDRESS_32BIT,
+                PAGE_READWRITE,
+            );
+        }
+        if size == 0 {
+            return std::ptr::null_mut();
+        }
+        let Some(alloc_size) = size.checked_add(align - PAGE) else {
+            return std::ptr::null_mut();
+        };
+        let raw = XMemVirtualAlloc(
             std::ptr::null_mut(),
-            size,
+            alloc_size,
             MEM_RESERVE | MEM_COMMIT,
             GRAPHICS | ADDRESS_32BIT,
             PAGE_READWRITE,
         );
+        if raw.is_null() {
+            return raw;
+        }
+        let base = raw as usize;
+        let Some(aligned) = base.checked_next_multiple_of(align) else {
+            // SAFETY: `raw` is the fresh reservation base returned above.
+            unsafe { VirtualFree(raw, 0, MEM_RELEASE) };
+            return std::ptr::null_mut();
+        };
+        let mut bases = ALLOC_32BIT_BASES.lock().unwrap_or_else(|e| e.into_inner());
+        if bases.try_reserve(1).is_err() {
+            drop(bases);
+            // SAFETY: `raw` is the fresh reservation base returned above.
+            unsafe { VirtualFree(raw, 0, MEM_RELEASE) };
+            return std::ptr::null_mut();
+        }
+        bases.insert(aligned, base);
+        return aligned as *mut c_void;
     }
     alloc_default(size, attributes, |user, layout| {
         register_block(registry_for(user), user, layout, |registry| registry.try_reserve(1))
@@ -479,8 +518,15 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         return;
     }
     if attributes & ALLOC_32BIT != 0 {
-        // SAFETY: the 32-bit path allocates a whole virtual reservation.
-        unsafe { VirtualFree(address, 0, MEM_RELEASE) };
+        let base = ALLOC_32BIT_BASES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(address as usize))
+            .unwrap_or(address as usize);
+        // SAFETY: `base` is the whole virtual reservation allocated by `XMemVirtualAlloc`.
+        if unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) } != 0 {
+            larp_gpu::regions::unreserved(base);
+        }
         return;
     }
     // A plausible but altered header could select the wrong base. Only
@@ -1711,7 +1757,7 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     let standard = larp_gpu::console::current().title_memory().1;
     let moved = kind == TITLE_TO_SYSTEM
         && TRANSFERRED
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
                 t.checked_add(size).filter(|&t| t <= standard)
             })
             .is_ok();
@@ -2299,5 +2345,37 @@ mod default_allocator_tests {
     fn an_allocation_whose_registration_fails_is_null() {
         let block = alloc_default(1000, 0, |_, _| false);
         assert!(block.is_null());
+    }
+
+    #[test]
+    fn alloc_32bit_honors_alignments_above_64kib_and_frees_underlying_reservation() {
+        use windows_sys::Win32::System::Memory::{MEM_FREE, VirtualQuery};
+
+        let _guard = ALLOC_TEST.lock().unwrap();
+        for (log2_align, size) in [(18u64, 128 * 1024usize), (22u64, 512 * 1024usize)] {
+            let align = 1usize << log2_align;
+            let attrs = (log2_align << ALIGNMENT_SHIFT) | ALLOC_32BIT;
+            let ptr = XMemAllocDefault(size, attrs);
+            assert!(!ptr.is_null(), "align={align:#x}");
+            let addr = ptr as usize;
+            assert_eq!(addr % align, 0, "pointer {addr:#x} not aligned to {align:#x}");
+            assert!(addr + size <= (1usize << 32), "pointer {addr:#x} outside 32-bit range");
+            assert!(ALLOC_32BIT_BASES.lock().unwrap().contains_key(&addr));
+            // Verify both ends of the user span are committed and writable.
+            unsafe {
+                ptr.cast::<u8>().write_volatile(0x5a);
+                ptr.cast::<u8>().add(size - 1).write_volatile(0xa5);
+                assert_eq!(ptr.cast::<u8>().read_volatile(), 0x5a);
+                assert_eq!(ptr.cast::<u8>().add(size - 1).read_volatile(), 0xa5);
+            }
+            XMemFreeDefault(ptr, attrs);
+            assert!(!ALLOC_32BIT_BASES.lock().unwrap().contains_key(&addr));
+            let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let queried = unsafe {
+                VirtualQuery(ptr, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>())
+            };
+            assert_ne!(queried, 0);
+            assert_eq!(mbi.State, MEM_FREE);
+        }
     }
 }

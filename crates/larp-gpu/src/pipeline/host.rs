@@ -40,7 +40,6 @@ pub(crate) struct GraphicsState {
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     depth_format: DXGI_FORMAT,
     samples: DXGI_SAMPLE_DESC,
-    described: OnceLock<Box<str>>,
 }
 
 impl Default for GraphicsState {
@@ -95,7 +94,6 @@ impl Default for GraphicsState {
                 Count: 1,
                 Quality: 0,
             },
-            described: OnceLock::new(),
         }
     }
 }
@@ -200,9 +198,6 @@ impl GraphicsState {
     /// # Safety
     /// `at` points at a whole subobject of type `kind`.
     pub(crate) unsafe fn read(&mut self, kind: u32, at: *const u8) -> bool {
-        // Invalidate before reading or returning early so a caller's failed
-        // or partial update can never leave a stale cached description.
-        self.described.take();
         // SAFETY: the caller passes a whole subobject.
         unsafe {
             let data = at.add(4);
@@ -282,9 +277,10 @@ impl GraphicsState {
 
     /// Everything the state holds, as text: part of a pipeline's name in
     /// its blob on disk and of the key a title pipeline has across runs.
-    /// Cached across calls for the current state.
-    pub(crate) fn describe(&self) -> &str {
-        self.described.get_or_init(|| self.format_description().into_boxed_str())
+    /// Computed on demand so retained `GraphicsState` objects do not cache
+    /// ~500-800 byte description strings across tens of thousands of PSOs.
+    pub(crate) fn describe(&self) -> String {
+        self.format_description()
     }
 
     fn format_description(&self) -> String {
@@ -922,7 +918,7 @@ pub(crate) struct BuiltPipeline {
     pub(crate) name: Arc<str>,
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    #[cfg(feature = "diagnostics")]
     pub(crate) state: String,
     /// The title's sample count and sample mask for it (1 and all enabled for
     /// compute): what the quad sample mask is compared with
@@ -1842,6 +1838,7 @@ impl HostPipeline {
                 inputs: Arc::from([]),
                 input_ranges: [(0, 0); 32],
                 rects: RectMode::None,
+                #[cfg(feature = "diagnostics")]
                 state: String::new(),
                 samples: 1,
                 sample_mask: u32::MAX,
@@ -1871,10 +1868,10 @@ impl HostPipeline {
         };
         // The variant's sample mask: all enabled, the quad mask in its place.
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
-        let state: Cow<'_, str> = if quad {
-            Cow::Owned(format!("{} quad mask", g.describe()))
+        let state = if quad {
+            format!("{} quad mask", g.describe())
         } else {
-            Cow::Borrowed(g.describe())
+            g.describe()
         };
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
@@ -1909,6 +1906,7 @@ impl HostPipeline {
                 inputs: Arc::from([]),
                 input_ranges: [(0, 0); 32],
                 rects: RectMode::None,
+                #[cfg(feature = "diagnostics")]
                 state: String::new(),
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
@@ -2068,6 +2066,7 @@ impl HostPipeline {
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
             group_base: None,
+            #[cfg(feature = "diagnostics")]
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -3140,9 +3139,8 @@ mod tests {
 
         push_input(&mut custom, "TEXCOORD", 1, DXGI_FORMAT_R16G16_FLOAT, 1, 12);
         push_input(&mut custom, "COLOR\"SPECIAL", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 24);
-        custom.described.take();
         assert_eq!(custom.describe(), custom.describe_legacy());
-        assert_eq!(custom.describe().as_ptr(), custom.describe().as_ptr());
+        assert_eq!(custom.describe(), custom.describe());
     }
 
     #[test]
@@ -3183,7 +3181,7 @@ mod tests {
         let after_inputs = state.describe().to_owned();
         assert_ne!(after_inputs, after_depth);
         assert_eq!(after_inputs, state.describe_legacy());
-        assert_eq!(state.describe().as_ptr(), state.describe().as_ptr());
+        assert_eq!(state.describe(), state.describe());
     }
 
     #[test]

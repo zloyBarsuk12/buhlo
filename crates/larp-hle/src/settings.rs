@@ -216,8 +216,19 @@ fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
     (v.is_finite() && (min..=max).contains(&v)).then_some(v)
 }
 
+static IGNORE_RESOLUTION_ENV: AtomicBool = AtomicBool::new(false);
+
+/// Marks `LARP_RESOLUTION` as superseded by `LARP_ULTRAWIDE=1` (`uw-options.ini`)
+/// for this process without mutating the OS environment block.
+pub fn ignore_resolution_env() {
+    IGNORE_RESOLUTION_ENV.store(true, Ordering::Relaxed);
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
+    if matches!(s.target, Target::OutputSize { .. }) && IGNORE_RESOLUTION_ENV.load(Ordering::Relaxed) {
+        return None;
+    }
     let var = s.env?;
     let text = std::env::var(var).ok()?;
     let value = match s.target {

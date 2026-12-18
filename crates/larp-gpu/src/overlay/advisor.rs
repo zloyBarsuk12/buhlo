@@ -511,7 +511,7 @@ impl Diagnosis {
             Diagnosis::FrameCap { cap } if cap >= HIGHEST_CAP => {
                 format!("Capped at {cap} FPS (F10 -> Frame-rate cap)")
             }
-            Diagnosis::FrameCap { cap } => format!("FPS cap ({cap} FPS) - raise cap in F10"),
+            Diagnosis::FrameCap { cap } => format!("FPS cap ({cap} FPS) - raise Frame-rate cap in F10"),
             Diagnosis::GpuBound { busy, fix } => {
                 let fix = match fix {
                     GpuFix::NeuralRendering => "turn off Neural Rendering or lower DLSS mode",
@@ -560,7 +560,7 @@ impl Diagnosis {
             Diagnosis::LowMemory { .. } => "close background apps",
             Diagnosis::CompilingShaders { .. } => "clears by itself",
             Diagnosis::FrameCap { cap } if cap >= HIGHEST_CAP => "no higher cap in F10",
-            Diagnosis::FrameCap { .. } => "raise the cap in F10",
+            Diagnosis::FrameCap { .. } => "raise Frame-rate cap in F10",
             Diagnosis::GpuBound { fix: GpuFix::NeuralRendering, .. } => "turn off Neural Rendering",
             Diagnosis::GpuBound { fix: GpuFix::FrameGeneration, .. } => "enable Frame Gen",
             Diagnosis::GpuBound { fix: GpuFix::Resolution, .. } => "lower DLSS or resolution",
@@ -1704,8 +1704,8 @@ mod tests {
         assert_eq!(Diagnosis::CompilingShaders { left: 42 }.summary(), "Preparing pipelines (42 left)");
         assert_eq!(Diagnosis::CompilingShaders { left: 42 }.short(), "42 pipelines left");
         // Under the highest cap F10 offers, raising it helps; at it, not.
-        assert_eq!(Diagnosis::FrameCap { cap: 30 }.summary(), "FPS cap (30 FPS) - raise cap in F10");
-        assert_eq!(Diagnosis::FrameCap { cap: 30 }.tip(), Some("raise the cap in F10"));
+        assert_eq!(Diagnosis::FrameCap { cap: 30 }.summary(), "FPS cap (30 FPS) - raise Frame-rate cap in F10");
+        assert_eq!(Diagnosis::FrameCap { cap: 30 }.tip(), Some("raise Frame-rate cap in F10"));
         for cap in [HIGHEST_CAP, 240] {
             let d = Diagnosis::FrameCap { cap };
             assert!(!d.summary().contains("raise") && !d.tip().unwrap().contains("raise"), "{}", d.summary());

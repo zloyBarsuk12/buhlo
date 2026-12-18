@@ -298,6 +298,18 @@ mod tests {
         let v3 = info_for_cpu(source, dual_v3, Some(tag), false).unwrap();
         assert_eq!(v3.asset_name, ASSET_NAME);
         assert_eq!(v3.asset_size, Some(42));
+
+        // Intel CPU with full AVX-512 (no SSE4a / GenuineIntel) must resolve to buhlo-win64.zip.
+        let mut dual_intel_avx512 = fixture(source, tag);
+        dual_intel_avx512.assets.push(GitHubAsset {
+            name: ZNVER4_ASSET_NAME.into(),
+            size: 99,
+            browser_download_url: format!("{}/download/{tag}/{ZNVER4_ASSET_NAME}", source.page()),
+        });
+        let intel_prefers_zn4 = crate::cpu::supports_znver4_for_profile(false, &["sse4a"]);
+        assert!(!intel_prefers_zn4);
+        let intel_choice = info_for_cpu(source, dual_intel_avx512, Some(tag), intel_prefers_zn4).unwrap();
+        assert_eq!(intel_choice.asset_name, ASSET_NAME);
     }
 
     #[test]

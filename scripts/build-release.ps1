@@ -390,6 +390,42 @@ foreach ($source in $sources) {
     }
 }
 
+# Verify that the compiled shader pack digest matches SHADER_PACK_SHA256 in
+# launcher/src-tauri/src/pcsetup.rs (sorted name + NUL + 32-byte binary SHA-256).
+$pcsetupPath = Join-Path $launcherDir 'src-tauri\src\pcsetup.rs'
+$pcsetupRs = Get-Content -Raw -LiteralPath $pcsetupPath
+$packHashMatches = [regex]::Matches(($pcsetupRs -replace '(?m)//.*$', ''),
+    '(?m)^\s*const\s+SHADER_PACK_SHA256:\s*&str\s*=\s*"([0-9a-f]{64})"\s*;')
+if ($packHashMatches.Count -ne 1) {
+    throw "Expected one 64-hex SHADER_PACK_SHA256 constant in '$pcsetupPath'."
+}
+$expectedShaderPackHash = $packHashMatches[0].Groups[1].Value
+$sortedShaderNames = [string[]]@($shaderFiles.Keys)
+[Array]::Sort($sortedShaderNames, [StringComparer]::Ordinal)
+$sha256 = [Security.Cryptography.SHA256]::Create()
+$packBuffer = New-Object IO.MemoryStream
+try {
+    foreach ($shaderName in $sortedShaderNames) {
+        $shaderItem = $shaderFiles[$shaderName]
+        if ($shaderItem.Length -lt 1 -or $shaderItem.Length -gt 16MB) {
+            throw "Invalid size ($($shaderItem.Length) bytes) for shader '$shaderName'."
+        }
+        $fileBytes = [IO.File]::ReadAllBytes($shaderItem.FullName)
+        $fileDigest = $sha256.ComputeHash($fileBytes)
+        $nameBytes = [Text.Encoding]::UTF8.GetBytes($shaderName)
+        $packBuffer.Write($nameBytes, 0, $nameBytes.Length)
+        $packBuffer.WriteByte(0)
+        $packBuffer.Write($fileDigest, 0, $fileDigest.Length)
+    }
+    $actualShaderPackHash = [BitConverter]::ToString($sha256.ComputeHash($packBuffer.ToArray())).Replace('-', '').ToLowerInvariant()
+} finally {
+    $packBuffer.Dispose()
+    $sha256.Dispose()
+}
+if ($actualShaderPackHash -cne $expectedShaderPackHash) {
+    throw "Bundled shader pack SHA-256 mismatch: built pack is $actualShaderPackHash, but '$pcsetupPath' has SHADER_PACK_SHA256 = $expectedShaderPackHash."
+}
+
 $package = 'buhlo-win64'
 $zipName = "$package.zip"
 $znver4ZipName = 'buhlo-7800x3d-rtx5080-win64.zip'

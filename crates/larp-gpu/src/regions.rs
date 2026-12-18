@@ -1478,6 +1478,7 @@ pub fn unreserved(base: usize) {
     let max_end = freed_owned_end.into_iter().chain(freed_region_end).max();
     if let Some(end) = max_end {
         crate::rt::prune_slots_range(base as u64, end as u64);
+        crate::resource::release_placed_range(base as u64, end as u64);
     }
 }
 

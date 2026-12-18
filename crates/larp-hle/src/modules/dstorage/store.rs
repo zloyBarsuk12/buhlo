@@ -308,14 +308,17 @@ pub(crate) fn open(dir: PathBuf) {
     let Some(store) = STORE.get() else { return };
     let started = std::thread::Builder::new()
         .name("dstorage store".into())
-        .spawn(move || match load(store, &dir) {
-            Ok(files) => {
-                store.state.store(READY, Release);
-                write(store, files);
-            }
-            Err(error) => {
-                store.fail_startup();
-                tracing::warn!(dir = %dir.display(), %error, "dstorage store: cannot be opened; nothing is stored or served");
+        .spawn(move || {
+            crate::modules::placement::bind_background_ecores(true);
+            match load(store, &dir) {
+                Ok(files) => {
+                    store.state.store(READY, Release);
+                    write(store, files);
+                }
+                Err(error) => {
+                    store.fail_startup();
+                    tracing::warn!(dir = %dir.display(), %error, "dstorage store: cannot be opened; nothing is stored or served");
+                }
             }
         });
     if started.is_err() {

@@ -305,12 +305,12 @@ pub fn start() {
             "thread placement: AMD 3D V-Cache detected (Ryzen X3D unified L3)"
         );
     }
+    if background_ecores_enabled() {
+        larp_gpu::on_background_thread(bind_background_ecores);
+    }
     if let Some(mask) = bound_to() {
         larp_gpu::set_frame_threads(mask.count_ones() as usize);
         larp_gpu::on_frame_thread(frame_thread);
-        if background_ecores_mask().is_some() {
-            larp_gpu::on_background_thread(bind_background_ecores);
-        }
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
     }
@@ -349,29 +349,32 @@ pub(crate) fn background_ecores_count() -> usize {
     background_ecores_mask().map_or(0, |m| m.count_ones() as usize)
 }
 
-/// Binds (`ecores_only = true`) or unbinds (`false`) the current background worker
-/// thread onto non-frame E-cores so background decompression/compiles never preempt
-/// P-core title/render threads on hybrid CPUs (e.g. i5-14600KF 6P+8E).
+/// Applies (`ecores_only = true`) or clears (`false`) Windows **EcoQoS**
+/// (`ThreadPowerThrottling` / `THREAD_POWER_THROTTLING_EXECUTION_SPEED`) on the
+/// current background worker thread (`dstorage`, `pipeline::blobs`, `drivercache`,
+/// in-world pipeline & texture upload workers) without rigid `SetThreadAffinityMask`
+/// pinning. On hybrid Intel CPUs (such as Core i9-12900KF 8P+8E), Windows 11 Thread
+/// Director automatically schedules EcoQoS threads onto the 8 E-cores while allowing
+/// graceful spillover under load instead of starving.
 pub(crate) fn bind_background_ecores(ecores_only: bool) {
-    let Some(bg_mask) = background_ecores_mask() else { return };
-    // Restore the worker's original affinity on bulk loads. Its inherited
-    // mask may be narrower than the process-wide mask.
-    thread_local! { static OLD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
-    let previous = OLD.get();
-    if ecores_only == (previous != 0) { return; }
-    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
-    let old = set(current_thread(), if ecores_only { bg_mask } else { previous });
-    if old == 0 {
-        tracing::debug!("thread placement: background affinity request declined");
+    if !background_ecores_enabled() {
         return;
     }
-    OLD.set(if ecores_only { old } else { 0 });
+    thread_local! { static APPLIED: Cell<Option<bool>> = const { Cell::new(None) }; }
+    if APPLIED.get() == Some(ecores_only) {
+        return;
+    }
+    if !set_thread_eco_qos(current_thread(), ecores_only) {
+        tracing::debug!("thread placement: background EcoQoS request declined");
+        return;
+    }
+    APPLIED.set(Some(ecores_only));
     static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if ecores_only && !LOGGED.swap(true, Relaxed) {
         tracing::info!(
-            ecores = listed(bg_mask as u64),
-            count = bg_mask.count_ones(),
-            "thread placement: background decompression & in-world pipeline workers offloaded to E-cores (LARP_BG_ECORES=1)"
+            ecores = ?background_ecores_mask().map(|m| listed(m as u64)),
+            ecore_count = background_ecores_count(),
+            "thread placement: background workers set to EcoQoS (ThreadPowerThrottling, LARP_BG_ECORES=1)"
         );
     }
 }
@@ -478,9 +481,95 @@ enum Side {
 /// the host refused.
 static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Binds `thread` to [`bound_to`]'s processors, if any.
+/// Resolves Windows CPU Set IDs (`SYSTEM_CPU_SET_INFORMATION`) for group-0 logical
+/// processors present in `mask`, enabling soft P-core / L3-domain preference via
+/// `SetThreadSelectedCpuSets` instead of hard `SetThreadAffinityMask` pinning.
+fn cpu_set_ids_for_mask(mask: usize) -> Option<&'static [u32]> {
+    static IDS: OnceLock<Option<(usize, Vec<u32>)>> = OnceLock::new();
+    let cached = IDS.get_or_init(|| {
+        use windows_sys::Win32::System::SystemInformation::{
+            CpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
+        };
+        type Query = unsafe extern "system" fn(*mut SYSTEM_CPU_SET_INFORMATION, u32, *mut u32, *mut c_void, u32) -> i32;
+        let query_addr = crate::host::function("kernel32.dll", "GetSystemCpuSetInformation")?;
+        // SAFETY: documented System32 export signature.
+        let query = unsafe { std::mem::transmute::<usize, Query>(query_addr) };
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let mut needed = 0u32;
+        // SAFETY: size probe with null buffer and 0 length.
+        unsafe { query(std::ptr::null_mut(), 0, &mut needed, process, 0) };
+        if needed == 0 {
+            return None;
+        }
+        let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+        // SAFETY: 8-byte aligned buffer sized from `needed`.
+        if unsafe { query(buf.as_mut_ptr().cast(), needed, &mut needed, process, 0) } == 0 {
+            return None;
+        }
+        let bytes: &[u8] = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), needed as usize) };
+        let target_mask = bound_to()?;
+        let mut ids = Vec::new();
+        let mut offset = 0usize;
+        while offset + size_of::<SYSTEM_CPU_SET_INFORMATION>() <= bytes.len() {
+            // SAFETY: bounds checked above; read unaligned to avoid alignment assumptions on variable-sized entries.
+            let info = unsafe { bytes.as_ptr().add(offset).cast::<SYSTEM_CPU_SET_INFORMATION>().read_unaligned() };
+            let step = info.Size as usize;
+            if step < 8 || offset + step > bytes.len() {
+                break;
+            }
+            if info.Type == CpuSetInformation {
+                // SAFETY: `info.Type == CpuSetInformation` selects the `CpuSet` union arm.
+                let set = unsafe { info.Anonymous.CpuSet };
+                let idx = usize::from(set.LogicalProcessorIndex);
+                if set.Group == 0 && idx < usize::BITS as usize && (target_mask >> idx) & 1 != 0 {
+                    ids.push(set.Id);
+                }
+            }
+            offset += step;
+        }
+        (!ids.is_empty()).then_some((target_mask, ids))
+    });
+    cached
+        .as_ref()
+        .filter(|(cached_mask, _)| *cached_mask == mask)
+        .map(|(_, ids)| ids.as_slice())
+}
+
+fn try_set_selected_cpu_sets(thread: *mut c_void, ids: &[u32]) -> Option<bool> {
+    type SetSets = unsafe extern "system" fn(*mut c_void, *const u32, u32) -> i32;
+    static SET_SETS: OnceLock<Option<SetSets>> = OnceLock::new();
+    let &set = SET_SETS
+        .get_or_init(|| {
+            let addr = crate::host::function("kernel32.dll", "SetThreadSelectedCpuSets")?;
+            // SAFETY: documented System32 export signature.
+            Some(unsafe { std::mem::transmute::<usize, SetSets>(addr) })
+        })
+        .as_ref()?;
+    // SAFETY: valid thread handle and contiguous slice of CPU Set IDs.
+    Some(unsafe { set(thread, ids.as_ptr(), ids.len() as u32) != 0 })
+}
+
+/// Places `thread` onto [`bound_to`]'s fast processors using soft Windows CPU Sets
+/// (`SetThreadSelectedCpuSets`) + HighQoS (`disable_thread_power_throttling`),
+/// falling back to `SetThreadAffinityMask` only where CPU Sets are unavailable.
 fn bind(thread: *mut c_void, side: Side) {
     let Some(mask) = bound_to() else { return };
+    let _ = disable_thread_power_throttling(thread);
+    if let Some(ids) = cpu_set_ids_for_mask(mask)
+        && let Some(applied) = try_set_selected_cpu_sets(thread, ids)
+    {
+        if applied {
+            BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
+            return;
+        }
+        if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
+            tracing::warn!(
+                error = %std::io::Error::last_os_error(),
+                "thread placement: SetThreadSelectedCpuSets declined; thread runs across all process processors"
+            );
+        }
+        return;
+    }
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
         if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
@@ -554,6 +643,25 @@ fn disable_thread_power_throttling(thread: *mut c_void) -> bool {
     // SAFETY: the host borrows the thread handle and the typed state only for this call.
     unsafe {
         SetThreadInformation(thread, ThreadPowerThrottling, (&raw const keep).cast(), size_of_val(&keep) as u32) != 0
+    }
+}
+
+/// Enables (`eco = true`, EcoQoS / E-core preference) or resets (`eco = false`,
+/// default OS QoS) execution-speed power throttling on `thread`.
+fn set_thread_eco_qos(thread: *mut c_void, eco: bool) -> bool {
+    use windows_sys::Win32::System::Threading::{
+        SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, ThreadPowerThrottling,
+    };
+    let mask = if eco { THREAD_POWER_THROTTLING_EXECUTION_SPEED } else { 0 };
+    let state = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: mask,
+        StateMask: mask,
+    };
+    // SAFETY: the host borrows the thread handle and the typed state only for this call.
+    unsafe {
+        SetThreadInformation(thread, ThreadPowerThrottling, (&raw const state).cast(), size_of_val(&state) as u32) != 0
     }
 }
 
@@ -1443,5 +1551,18 @@ pub(crate) mod tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn background_eco_qos_toggles_cleanly_without_changing_hard_affinity() {
+        std::thread::spawn(|| {
+            let thread = super::current_thread();
+            assert!(super::set_thread_eco_qos(thread, true));
+            assert!(super::set_thread_eco_qos(thread, false));
+            assert!(super::disable_thread_power_throttling(thread));
+        })
+        .join()
+        .unwrap();
     }
 }

@@ -2,16 +2,16 @@
 //! 1b3a83d589b9) via ka1qux/clancy-larp 072268e50d1a. Opt in with
 //! `LARP_TEXTURE_AT_CACHE=1`.
 //!
-//! Only [`super::PLACED_TEXTURES`] qualifies. Its first reference stays in
-//! the append-only table for the run. We borrow that same identity, without
-//! keeping a host texture, a view, an alias decision or a new reference.
-//! If the table ever evicts entries this cache must be invalidated too.
+//! Only [`super::PLACED_TEXTURES`] qualifies. Each entry stores a cloned
+//! `Arc<Held>` so a reader thread retains strong COM ownership of the placed
+//! `Resource` even if [`invalidate`] and `release_placed_range` concurrently
+//! evict the shared table entry on another thread.
 
 use std::cell::RefCell;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::This;
+use super::Held;
 use crate::host::FastMap;
 
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -32,7 +32,7 @@ pub(super) fn enabled() -> bool {
     *ON.get_or_init(|| requested(std::env::var("LARP_TEXTURE_AT_CACHE").ok().as_deref()))
 }
 
-type Entries = FastMap<(u64, [u32; 14]), This>;
+type Entries = FastMap<(u64, [u32; 14]), Arc<Held>>;
 const LIMIT: usize = 16_384;
 
 thread_local! {
@@ -42,8 +42,8 @@ thread_local! {
 pub(super) fn lookup(
     address: u64,
     key: &[u32; 14],
-    table: impl FnOnce(u64, &[u32; 14]) -> Option<This>,
-) -> Option<This> {
+    table: impl FnOnce(u64, &[u32; 14]) -> Option<Arc<Held>>,
+) -> Option<Arc<Held>> {
     let generation = GENERATION.load(Ordering::Acquire);
     // If thread-local storage is being torn down, use the shared table alone.
     if let Ok(Some(found)) = LOCAL.try_with(|cache| {
@@ -53,14 +53,14 @@ pub(super) fn lookup(
             cache.0 = generation;
             return None;
         }
-        cache.1.get(&(address, *key)).copied()
+        cache.1.get(&(address, *key)).cloned()
     }) {
         return Some(found);
     }
     // Drop the borrow before going through the driver and creation callbacks.
     // Publish only once all initialization under the table lock has finished.
     let found = table(address, key)?;
-    if !found.is_null() {
+    if !found.get().is_null() {
         let _ = LOCAL.try_with(|cache| {
             let mut cache = cache.borrow_mut();
             let now = GENERATION.load(Ordering::Acquire);
@@ -68,7 +68,7 @@ pub(super) fn lookup(
                 cache.1.clear();
                 cache.0 = now;
             }
-            cache.1.insert((address, *key), found);
+            cache.1.insert((address, *key), Arc::clone(&found));
         });
     }
     Some(found)
@@ -101,27 +101,36 @@ mod tests {
         // Use a fresh TLS lifetime for synthetic identities that must never
         // escape into another test. No pointer in these tests is dereferenced.
         std::thread::spawn(|| {
-            let first: This = std::ptr::without_provenance(0x1000);
-            let other: This = std::ptr::without_provenance(0x2000);
+            let first = Arc::new(Held::synthetic_for_test(0x1000));
+            let other = Arc::new(Held::synthetic_for_test(0x2000));
+            let null_held = Arc::new(Held::synthetic_for_test(0));
             let mut desc = [3; 14];
             let key = placed_desc_key(&desc);
-            assert_eq!(lookup(7, &key, |_, _| None), None);
-            assert_eq!(
-                lookup(7, &key, |_, _| Some(std::ptr::null())),
-                Some(std::ptr::null())
+            assert!(lookup(7, &key, |_, _| None).is_none());
+            assert!(
+                lookup(7, &key, |_, _| Some(Arc::clone(&null_held)))
+                    .unwrap()
+                    .get()
+                    .is_null()
             );
-            assert_eq!(lookup(7, &key, |_, _| Some(first)), Some(first));
+            assert_eq!(
+                lookup(7, &key, |_, _| Some(Arc::clone(&first))).unwrap().get(),
+                first.get()
+            );
             desc[1] = 8;
             desc[13] = 9;
             assert_eq!(
-                lookup(7, &placed_desc_key(&desc), |_, _| unreachable!()),
-                Some(first)
+                lookup(7, &placed_desc_key(&desc), |_, _| unreachable!()).unwrap().get(),
+                first.get()
             );
-            assert_eq!(lookup(8, &key, |_, _| Some(other)), Some(other));
+            assert_eq!(
+                lookup(8, &key, |_, _| Some(Arc::clone(&other))).unwrap().get(),
+                other.get()
+            );
             desc[2] += 1;
             assert_eq!(
-                lookup(7, &placed_desc_key(&desc), |_, _| Some(other)),
-                Some(other)
+                lookup(7, &placed_desc_key(&desc), |_, _| Some(Arc::clone(&other))).unwrap().get(),
+                other.get()
             );
         })
         .join()
@@ -132,16 +141,42 @@ mod tests {
     fn misses_allow_nested_lookup_and_remain_bounded() {
         std::thread::spawn(|| {
             let key = [0; 14];
-            let id: This = std::ptr::without_provenance(0x1000);
-            let nested = lookup(1, &key, |_, _| lookup(2, &key, |_, _| Some(id)));
-            assert_eq!(nested, Some(id));
+            let id = Arc::new(Held::synthetic_for_test(0x1000));
+            let nested = lookup(1, &key, |_, _| lookup(2, &key, |_, _| Some(Arc::clone(&id))));
+            assert_eq!(nested.unwrap().get(), id.get());
             for addr in 3..=LIMIT as u64 {
-                assert_eq!(lookup(addr, &key, |_, _| Some(id)), Some(id));
+                assert_eq!(
+                    lookup(addr, &key, |_, _| Some(Arc::clone(&id))).unwrap().get(),
+                    id.get()
+                );
             }
             LOCAL.with(|map| assert_eq!(map.borrow().1.len(), LIMIT));
-            assert_eq!(lookup(0, &key, |_, _| Some(id)), Some(id));
+            assert_eq!(
+                lookup(0, &key, |_, _| Some(Arc::clone(&id))).unwrap().get(),
+                id.get()
+            );
             LOCAL.with(|map| assert_eq!(map.borrow().1.len(), 1));
-            assert_eq!(lookup(1, &key, |_, _| None), None);
+            assert!(lookup(1, &key, |_, _| None).is_none());
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn generation_invalidation_evicts_tls_while_cloned_arc_stays_alive() {
+        std::thread::spawn(|| {
+            let key = [1; 14];
+            let initial = Arc::new(Held::synthetic_for_test(0x1000));
+            let replacement = Arc::new(Held::synthetic_for_test(0x2000));
+            let reader_hold = lookup(42, &key, |_, _| Some(Arc::clone(&initial))).unwrap();
+            assert_eq!(Arc::strong_count(&initial), 3); // `initial` + TLS + `reader_hold`
+            drop(initial);
+            invalidate();
+            let after = lookup(42, &key, |_, _| Some(Arc::clone(&replacement))).unwrap();
+            assert_eq!(after.get(), replacement.get());
+            // The in-flight reader still holds a valid strong reference after TLS eviction.
+            assert_eq!(Arc::strong_count(&reader_hold), 1);
+            assert_eq!(reader_hold.get(), std::ptr::without_provenance(0x1000));
         })
         .join()
         .unwrap();

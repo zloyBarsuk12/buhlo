@@ -428,8 +428,9 @@ fn loading_art() -> Vec<Patch> {
 const DEVICE_THUNK: usize = 0x5F3FD80;
 const DEVICE_SLOT: usize = 0x5F40FF0; // zero-filled .text tail, after MENU_CAVE
 
-fn lighting(o: &Options, native: bool, hook: u64) -> Vec<Patch> {
+fn lighting(o: &Options, full_scale: bool, hook: u64) -> Vec<Patch> {
     let Some((rx, _)) = o.res else { return vec![] };
+    let native = o.hosted || o.disable_upscaling != DisableUpscaling::Off || full_scale;
     if (if native { rx } else { rx * 2 / 3 }) <= 4096 { return vec![] }
     let jmp = |to: usize| [hex("ff25"), rel(to, DEVICE_THUNK + 6).to_vec()].concat();
     vec![(DEVICE_SLOT, vec![0; 8], hook.to_le_bytes().to_vec()), (DEVICE_THUNK, jmp(tiles::CREATE_DEVICE_IAT), jmp(DEVICE_SLOT))]
@@ -1144,11 +1145,9 @@ fn apply_options_to_image(base: usize, o: &Options, gate: &Gate) -> bool {
     } else {
         None
     };
-    let native = o.hosted
-        || o.disable_upscaling != DisableUpscaling::Off
-        || full_render_scale(&read).is_some_and(|p| p.is_empty());
+    let full_scale = full_render_scale(&read).is_some_and(|p| p.is_empty());
     let mut extra = memory_only(o, hud_at, pages_at);
-    extra.extend(lighting(o, native, tiles::create_device as *const () as u64));
+    extra.extend(lighting(o, full_scale, tiles::create_device as *const () as u64));
     let extra_bad = differing(&extra, &read);
     let list = patch_list(o, &read).map(|mut l| {
         if extra_bad.is_empty() {
@@ -1246,10 +1245,10 @@ pub fn memory_patcher(o: Options) {
                     if pages_mem.is_none() { eprintln!("uw: no memory near the game for the page pool"); }
                 }
                 let pages_at = pages_mem.filter(|h| h.0 == base).map(|h| h.1.wrapping_sub(base));
-                // native: hosted (BUHLO DLAA / live F10 upscaler_mode), disable_upscaling, or render scale 1.0
-                let native = o.hosted || o.disable_upscaling != DisableUpscaling::Off || full_render_scale(&read).is_some_and(|p| p.is_empty());
+                // full_scale: render scale 1.0 in image; `lighting` also enables widening for `o.hosted` (DLAA / live F10) and `disable_upscaling`.
+                let full_scale = full_render_scale(&read).is_some_and(|p| p.is_empty());
                 let mut extra = memory_only(&o, hud_at, pages_at);
-                extra.extend(lighting(&o, native, tiles::create_device as *const () as u64));
+                extra.extend(lighting(&o, full_scale, tiles::create_device as *const () as u64));
                 let extra_bad = differing(&extra, &read);
                 let list = patch_list(&o, &read).map(|mut l| {
                     if extra_bad.is_empty() { l.extend(extra) } else { eprintln!("uw: game code differs at {}; HUD scale, menu and page pool patches left out", offsets(&extra_bad)) }
@@ -1468,10 +1467,39 @@ mod tests {
 
     #[test]
     fn lighting_is_only_hooked_past_4096_render_px() {
-        let n = |w, native| super::lighting(&crate::options::Options { res: Some((w, 1440)), ..Default::default() }, native, 1).len();
+        let n = |w, full_scale| super::lighting(&crate::options::Options { res: Some((w, 1440)), ..Default::default() }, full_scale, 1).len();
         assert_eq!((n(4096, true), n(4097, true), n(5120, false), n(6144, false), n(7680, false)), (0, 2, 0, 0, 2));
         let p = super::lighting(&crate::options::Options { res: Some((5120, 1440)), ..Default::default() }, true, 1);
         assert_eq!(p[1].1, super::hex("ff25923e8500"), "the thunk as the game has it");
+    }
+
+    #[test]
+    fn hosted_outputs_past_4096_px_widen_lighting_tiles_for_dlaa_and_live_f10() {
+        let count = |w, h, hosted, disable_upscaling| {
+            super::lighting(
+                &crate::options::Options {
+                    res: Some((w, h)),
+                    hosted,
+                    disable_upscaling,
+                    ..Default::default()
+                },
+                false,
+                1,
+            )
+            .len()
+        };
+        use crate::options::DisableUpscaling;
+        // Standard 16:9 4K (3840x2160), 21:9 (3440x1440), and exact 4096 boundary never hook lighting tiles.
+        assert_eq!(count(3440, 1440, true, DisableUpscaling::Off), 0);
+        assert_eq!(count(3840, 2160, true, DisableUpscaling::Off), 0);
+        assert_eq!(count(4096, 2160, true, DisableUpscaling::Off), 0);
+        // Hosted 32:9 (5120x1440) and >4096 px outputs always widen tile lists so DLAA and live F10 upscaler switches work.
+        assert_eq!(count(4097, 1440, true, DisableUpscaling::Off), 2);
+        assert_eq!(count(5120, 1440, true, DisableUpscaling::Off), 2);
+        // Unhosted 5120x1440 only widens when upscaling is disabled or render scale is 1.0.
+        assert_eq!(count(5120, 1440, false, DisableUpscaling::Off), 0);
+        assert_eq!(count(5120, 1440, false, DisableUpscaling::Game), 2);
+        assert_eq!(count(5120, 1440, false, DisableUpscaling::Full), 2);
     }
 
     #[test]

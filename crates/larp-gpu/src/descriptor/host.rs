@@ -5057,7 +5057,7 @@ fn placed_texture_with(view: &View, making: bool) -> Option<super::PinnedView> {
         _ => {}
     }
     let texture = crate::resource::texture_at(address, resource)?;
-    super::pin_view(View::Shader(texture as usize, words))
+    super::pin_view(View::Shader(texture.get() as usize, words))
 }
 
 /// What a use of a texture view finds the view to be (`crate::draw`'s

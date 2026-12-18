@@ -38,12 +38,69 @@ pub struct Started {
     pub ini: PathBuf,
 }
 
+/// Which configuration source supplied the active ultrawide options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModeSource {
+    /// Full `uw-options.ini` configuration (`LARP_ULTRAWIDE=1`).
+    Ini,
+    /// Unlisted `LARP_RESOLUTION` preset (resolution, aspect, and UI patches only).
+    Preset((u32, u32)),
+}
+
 fn resolve_options(custom: Option<(u32, u32)>, ini: impl FnOnce() -> options::Options) -> options::Options {
     if let Some(res) = custom {
         return options::Options { res: Some(res), hosted: true, ..Default::default() };
     }
     let o = ini();
     options::Options { hosted: patches::host_covers(&o), ..o }
+}
+
+/// Pure option selection without mutating process environment or spawning helper threads.
+/// When `toggled` is true, `uw-options.ini` is consulted first; if it yields no target
+/// resolution (`auto_res = false` and `res_x/res_y` empty) and an `unlisted` resolution
+/// preset was requested, falls back to the preset without keeping `uw-options.ini` side effects.
+fn select_options(
+    toggled: bool,
+    unlisted: Option<(u32, u32)>,
+    ini: impl FnOnce() -> options::Options,
+) -> Option<(options::Options, ModeSource)> {
+    if toggled {
+        let ini_opts = resolve_options(None, ini);
+        if ini_opts.res.is_none()
+            && let Some(res) = unlisted
+        {
+            return Some((resolve_options(Some(res), || unreachable!()), ModeSource::Preset(res)));
+        }
+        Some((ini_opts, ModeSource::Ini))
+    } else {
+        unlisted.map(|res| (resolve_options(Some(res), || unreachable!()), ModeSource::Preset(res)))
+    }
+}
+
+fn setup_dir(dir: &PathBuf, game_dir: Option<PathBuf>) {
+    let _ = std::fs::create_dir_all(dir);
+    let _ = sys::DIR.set(dir.clone());
+    if let Some(game) = game_dir
+        && std::env::var_os("VICTORY_GAME_DIR").is_none()
+    {
+        set_env("VICTORY_GAME_DIR", &game.to_string_lossy());
+    }
+    patches::restore_exe();
+}
+
+fn activate_runtime_effects(o: &options::Options) -> Option<(u32, u32)> {
+    let ui = patches::ui_size(o);
+    if o.disable_upscaling != options::DisableUpscaling::Off {
+        set_env("VICTORY_RENDER_SCALE", "1");
+    }
+    if o.borderless != options::Borderless::Off {
+        let (mode, res) = (o.borderless, o.res);
+        std::thread::Builder::new()
+            .name("ultrawide-window".into())
+            .spawn(move || window::borderless_watcher(mode, res))
+            .ok();
+    }
+    ui
 }
 
 /// Reads `uw-options.ini` in `dir` (created there on first start) and starts
@@ -62,26 +119,9 @@ pub fn start(dir: PathBuf, game_dir: Option<PathBuf>) -> Started {
 /// block, the render-target heaps and the page pool are left to VODKA
 /// ([`options::Options::hosted`]).
 fn init_options(dir: &PathBuf, game_dir: Option<PathBuf>, custom: Option<(u32, u32)>) -> (options::Options, Option<(u32, u32)>) {
-    let _ = std::fs::create_dir_all(dir);
-    let _ = sys::DIR.set(dir.clone());
-    if let Some(game) = game_dir
-        && std::env::var_os("VICTORY_GAME_DIR").is_none()
-    {
-        set_env("VICTORY_GAME_DIR", &game.to_string_lossy());
-    }
-    patches::restore_exe();
+    setup_dir(dir, game_dir);
     let o = resolve_options(custom, options::options);
-    let ui = patches::ui_size(&o);
-    if o.disable_upscaling != options::DisableUpscaling::Off {
-        set_env("VICTORY_RENDER_SCALE", "1");
-    }
-    if o.borderless != options::Borderless::Off {
-        let (mode, res) = (o.borderless, o.res);
-        std::thread::Builder::new()
-            .name("ultrawide-window".into())
-            .spawn(move || window::borderless_watcher(mode, res))
-            .ok();
-    }
+    let ui = activate_runtime_effects(&o);
     (o, ui)
 }
 
@@ -107,6 +147,37 @@ pub fn prepare_at(dir: PathBuf, game_dir: Option<PathBuf>, custom: Option<(u32, 
         patches::store_pending(o.clone());
     }
     Started { res: o.res, ui, hosted: o.hosted, patching, ini: dir.join("uw-options.ini") }
+}
+
+/// Single-pass selection and activation for `apps/larp`: evaluates `uw-options.ini`
+/// vs an unlisted `LARP_RESOLUTION` preset without duplicate side effects, then
+/// activates the chosen mode once.
+pub fn prepare_selected(
+    dir: PathBuf,
+    game_dir: Option<PathBuf>,
+    toggled: bool,
+    unlisted: Option<(u32, u32)>,
+) -> Option<(Started, ModeSource)> {
+    if !toggled && unlisted.is_none() {
+        return None;
+    }
+    setup_dir(&dir, game_dir);
+    let (o, source) = select_options(toggled, unlisted, options::options)?;
+    let ui = activate_runtime_effects(&o);
+    let patching = patches::wanted(&o);
+    if patching {
+        patches::store_pending(o.clone());
+    }
+    Some((
+        Started {
+            res: o.res,
+            ui,
+            hosted: o.hosted,
+            patching,
+            ini: dir.join("uw-options.ini"),
+        },
+        source,
+    ))
 }
 
 /// Synchronously applies the patches prepared by [`prepare_at`] directly to
@@ -145,7 +216,7 @@ pub fn ui_size(res: (u32, u32)) -> (u32, u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{options, patches, resolve_options};
+    use super::{ModeSource, options, patches, resolve_options, select_options};
 
     #[test]
     fn toggle_path_is_hosted_while_preserving_ini_options() {
@@ -189,5 +260,44 @@ mod tests {
         assert_eq!(resolved.res, Some((2560, 1600)));
         assert_eq!(resolved.hud_scale, None);
         assert_eq!(patches::ui_size(&resolved), Some((3840, 2400)));
+    }
+
+    #[test]
+    fn select_options_prefers_ini_when_res_set_and_cleanly_falls_back_to_preset() {
+        // Ini has 5120x1440 (auto_res) -> overrides unlisted 3440x1440 preset.
+        let (chosen, source) = select_options(true, Some((3440, 1440)), || options::Options {
+            res: Some((5120, 1440)),
+            borderless: options::Borderless::Fit,
+            disable_upscaling: options::DisableUpscaling::Game,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(source, ModeSource::Ini);
+        assert_eq!(chosen.res, Some((5120, 1440)));
+        assert_eq!(chosen.borderless, options::Borderless::Fit);
+
+        // Ini has no resolution (auto_res = false, res empty), unlisted preset present ->
+        // falls back to preset WITHOUT retaining ini borderless/disable_upscaling side effects.
+        let (fallback, source) = select_options(true, Some((3440, 1440)), || options::Options {
+            res: None,
+            borderless: options::Borderless::Stretch,
+            disable_upscaling: options::DisableUpscaling::Full,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(source, ModeSource::Preset((3440, 1440)));
+        assert_eq!(fallback.res, Some((3440, 1440)));
+        assert!(fallback.hosted);
+        assert_eq!(fallback.borderless, options::Borderless::Off);
+        assert_eq!(fallback.disable_upscaling, options::DisableUpscaling::Off);
+
+        // Toggle off with unlisted preset -> never reads ini.
+        let (preset, source) =
+            select_options(false, Some((2560, 1600)), || panic!("must not read ini")).unwrap();
+        assert_eq!(source, ModeSource::Preset((2560, 1600)));
+        assert_eq!(preset.res, Some((2560, 1600)));
+
+        // Neither toggle nor unlisted preset -> None.
+        assert!(select_options(false, None, || panic!("must not read ini")).is_none());
     }
 }

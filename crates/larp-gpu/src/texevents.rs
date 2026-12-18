@@ -3190,6 +3190,10 @@ pub(crate) fn forget_heap_range(base: usize, end: usize) {
 /// address) back to the pager (`crate::streamed::released`).
 pub(crate) fn released(start: usize, len: usize) {
     let _ = release(start as u64, len as u64, RELEASES);
+    crate::resource::release_placed_range(
+        start as u64,
+        (start as u64).saturating_add(len as u64),
+    );
 }
 
 /// GPU memory `[at, at + len)` of the streaming allocator's arena went
@@ -3963,6 +3967,7 @@ pub(crate) fn object_unmapped(resource: crate::object::This) {
     } else {
         vec![crate::resource::AtAddress {
             resource,
+            _held: None,
             placed: false,
             desc,
             host: crate::resource::host_copy_made(resource),
@@ -4073,7 +4078,7 @@ fn lock_written(resource: crate::object::This, mode: u8, flagged: bool, wrote: b
         add(LOCK_NO_HOST, 1);
         return;
     };
-    let t = crate::resource::AtAddress { resource, placed: false, desc, host: Some(host) };
+    let t = crate::resource::AtAddress { resource, _held: None, placed: false, desc, host: Some(host) };
     feed(address, vec![t], Fill::Unmap, &LOCK_COUNTS, 0);
 }
 
@@ -4099,6 +4104,7 @@ pub(crate) fn object_made(resource: crate::object::This, host: &Arc<crate::resou
     add(OBJECT_MADE + kind.index(), 1);
     let t = crate::resource::AtAddress {
         resource,
+        _held: None,
         placed: kind == crate::resource::Creation::PlacedView,
         desc,
         host: Some(host.clone()),

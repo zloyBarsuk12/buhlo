@@ -47,21 +47,62 @@ fn unavailable_v3() -> Vec<&'static str> {
 
 #[cfg(target_arch = "x86_64")]
 fn unavailable_znver4() -> Vec<&'static str> {
+    // Matches rustc --print cfg -C target-cpu=znver4 over x86-64-v3, including
+    // AMD-exclusive SSE4a (extrq/insertq) and the full Zen 4 AVX-512 subset so
+    // Intel AVX-512 CPUs never execute or auto-select znver4 binaries.
+    macro_rules! detect {
+        ($($feature:tt),+) => {
+            [$(($feature, std::is_x86_feature_detected!($feature))),+]
+        };
+    }
     let mut missing = unavailable_v3();
-    for (name, present) in [
-        ("avx512f", std::is_x86_feature_detected!("avx512f")),
-        ("avx512bw", std::is_x86_feature_detected!("avx512bw")),
-        ("avx512dq", std::is_x86_feature_detected!("avx512dq")),
-        ("avx512vl", std::is_x86_feature_detected!("avx512vl")),
-        ("avx512vbmi", std::is_x86_feature_detected!("avx512vbmi")),
-        ("avx512vbmi2", std::is_x86_feature_detected!("avx512vbmi2")),
-        ("avx512vnni", std::is_x86_feature_detected!("avx512vnni")),
-    ] {
+    for (name, present) in detect!(
+        "adx",
+        "aes",
+        "avx512bf16",
+        "avx512bitalg",
+        "avx512bw",
+        "avx512cd",
+        "avx512dq",
+        "avx512f",
+        "avx512ifma",
+        "avx512vbmi",
+        "avx512vbmi2",
+        "avx512vl",
+        "avx512vnni",
+        "avx512vpopcntdq",
+        "gfni",
+        "pclmulqdq",
+        "rdrand",
+        "rdseed",
+        "sha",
+        "sse4a",
+        "vaes",
+        "vpclmulqdq",
+        "xsavec",
+        "xsaveopt",
+        "xsaves"
+    ) {
         if !present {
             missing.push(name);
         }
     }
     missing
+}
+
+#[cfg(target_arch = "x86_64")]
+fn is_authentic_amd() -> bool {
+    let cpuid = core::arch::x86_64::__cpuid(0);
+    let mut vendor = [0u8; 12];
+    vendor[0..4].copy_from_slice(&cpuid.ebx.to_le_bytes());
+    vendor[4..8].copy_from_slice(&cpuid.edx.to_le_bytes());
+    vendor[8..12].copy_from_slice(&cpuid.ecx.to_le_bytes());
+    &vendor == b"AuthenticAMD"
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn is_authentic_amd() -> bool {
+    false
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -138,10 +179,14 @@ pub fn incompatibility_bytes(bytes: &[u8]) -> Option<String> {
     })
 }
 
-/// True when the current host CPU supports the Zen 4 / AVX-512 release target
-/// (`buhlo-7800x3d-rtx5080-win64.zip`).
+pub(crate) fn supports_znver4_for_profile(is_amd: bool, missing_znver4: &[&str]) -> bool {
+    is_amd && missing_znver4.is_empty()
+}
+
+/// True when the current host CPU is an AuthenticAMD Zen 4+ processor supporting
+/// the full `-C target-cpu=znver4` instruction set (`buhlo-7800x3d-rtx5080-win64.zip`).
 pub fn supports_znver4() -> bool {
-    unavailable_znver4().is_empty()
+    supports_znver4_for_profile(is_authentic_amd(), &unavailable_znver4())
 }
 
 #[cfg(test)]
@@ -166,6 +211,20 @@ mod tests {
         assert!(check(&["bmi2"], &["bmi2"], || inspect_baseline(&b"BUHLO-CPU:x86-64-v2;"[..])).is_none());
         assert!(check(&["avx2"], &["avx2"], || Err(io::ErrorKind::PermissionDenied.into())).is_none());
         assert!(check(&[], &[], || panic!("checked a supported CPU")).is_none());
+    }
+
+    #[test]
+    fn intel_avx512_without_sse4a_rejects_znver4_and_selects_v3() {
+        // Intel CPUs with AVX-512 (Rocket Lake, Xeon, early-BIOS Alder Lake) lack AMD SSE4a.
+        assert_eq!(
+            check(&[], &["sse4a"], || inspect_baseline(ZNVER4_MARKER)).as_deref(),
+            Some("This build needs an AMD Zen 4 (Ryzen 7000/7800X3D) or AVX-512 CPU. Unavailable features: SSE4A.")
+        );
+        assert!(check(&[], &["sse4a"], || inspect_baseline(V3_MARKER)).is_none());
+        assert!(!supports_znver4_for_profile(false, &["sse4a"]));
+        assert!(!supports_znver4_for_profile(false, &[]));
+        assert!(!supports_znver4_for_profile(true, &["avx512bf16"]));
+        assert!(supports_znver4_for_profile(true, &[]));
     }
 
     #[test]

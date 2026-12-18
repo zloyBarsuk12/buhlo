@@ -158,23 +158,24 @@ pub fn ultrawide_target() -> Option<UltrawideTarget> {
 /// `game_dir` is the title's folder (its version check).
 pub fn start_ultrawide(game_dir: Option<&Path>) {
     let toggled = std::env::var("LARP_ULTRAWIDE").is_ok_and(|v| v.trim() == "1");
-    let unlisted = unlisted_resolution();
-    let custom = (!toggled).then_some(unlisted).flatten();
-    if !toggled && custom.is_none() {
+    let raw_res_env = std::env::var("LARP_RESOLUTION")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    let unlisted = raw_res_env.as_deref().and_then(unlisted_resolution_of);
+    if !toggled && unlisted.is_none() {
         return;
     }
     let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("ultrawide"))) else {
         return;
     };
     larp_gpu::register_widened_shader_lookup(larp_ultrawide::original_for_widened);
-    let mut started = larp_ultrawide::prepare_at(dir.clone(), game_dir.map(Path::to_path_buf), custom);
-    if toggled && started.res.is_none() && unlisted.is_some() {
-        started = larp_ultrawide::prepare_at(dir, game_dir.map(Path::to_path_buf), unlisted);
-    } else if toggled && started.patching && started.res.is_some() {
-        // SAFETY: runs on `larp-main` before any worker or title thread is spawned,
-        // so a launcher preset like 3440x1440 does not override uw-options.ini's 32:9 auto_res.
-        unsafe { std::env::remove_var("LARP_RESOLUTION") };
-    }
+    let Some((started, source)) =
+        larp_ultrawide::prepare_selected(dir, game_dir.map(Path::to_path_buf), toggled, unlisted)
+    else {
+        return;
+    };
+    let res = started.res.map_or("the title's own".to_string(), |(w, h)| format!("{w}x{h}"));
     if started.patching
         && let Some(output) = started.res
     {
@@ -184,14 +185,30 @@ pub fn start_ultrawide(game_dir: Option<&Path>) {
             hosted: started.hosted,
         });
         larp_hle::settings::any_size_patches(larp_ultrawide::settle);
+        if source == larp_ultrawide::ModeSource::Ini {
+            larp_hle::settings::ignore_resolution_env();
+            if let Some(overridden) = raw_res_env.as_deref()
+                && !overridden.eq_ignore_ascii_case("default")
+            {
+                tracing::info!(
+                    ultrawide_res = %res,
+                    ignored_larp_resolution = %overridden,
+                    ini = %started.ini.display(),
+                    "LARP_ULTRAWIDE=1 overrides LARP_RESOLUTION"
+                );
+                eprintln!(
+                    "Ultrawide (LARP_ULTRAWIDE=1, {}) overrides LARP_RESOLUTION={overridden} with {res}.",
+                    started.ini.display()
+                );
+            }
+        }
     }
-    let res = started.res.map_or("the title's own".to_string(), |(w, h)| format!("{w}x{h}"));
-    tracing::info!(res = %res, patching = started.patching, toggled, hosted = started.hosted, "ultrawide on");
-    match custom {
-        Some(_) => eprintln!(
+    tracing::info!(res = %res, patching = started.patching, toggled, hosted = started.hosted, ?source, "ultrawide on");
+    match source {
+        larp_ultrawide::ModeSource::Preset(_) => eprintln!(
             "Resolution {res} requests the built-in VI-Ultrawide patches by outcome. This preset ignores uw-options.ini."
         ),
-        None => eprintln!(
+        larp_ultrawide::ModeSource::Ini => eprintln!(
             "Ultrawide on (VI-Ultrawide by outcome): {res} resolution; options in {}.",
             started.ini.display()
         ),
@@ -202,9 +219,8 @@ pub fn start_ultrawide(game_dir: Option<&Path>) {
 /// mode list lacks it (3440x1440 or a 16:10 preset). These sizes need
 /// [`larp_ultrawide`]'s any-resolution patches, which this then starts
 /// with that size whatever the Ultrawide toggle says.
-fn unlisted_resolution() -> Option<(u32, u32)> {
-    let text = std::env::var("LARP_RESOLUTION").ok()?;
-    let (w, h) = larp_game::settings::output_choice(&text)?;
+fn unlisted_resolution_of(text: &str) -> Option<(u32, u32)> {
+    let (w, h) = larp_game::settings::output_choice(text)?;
     (!larp_game::settings::title_lists(w, h)).then_some((w, h))
 }
 

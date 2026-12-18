@@ -93,10 +93,14 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
     if let Some(reason) = crate::cpu::incompatibility_bytes(&entries[0].1) {
         bail!(reason);
     }
-    if let (Ok(core_stamp), Some(Ok(launcher_stamp))) = (
-        history::build_stamp(&entries[0].1),
-        launcher_bytes.as_deref().map(history::build_stamp),
-    ) {
+    if core_name.is_some() {
+        let launcher = launcher_bytes
+            .as_deref()
+            .context("Downloaded BUHLO release is missing buhlo-launcher.exe")?;
+        let core_stamp = history::build_stamp(&entries[0].1)
+            .context("Verifying core executable build ID")?;
+        let launcher_stamp = history::build_stamp(launcher)
+            .context("Verifying launcher executable build ID")?;
         ensure!(
             core_stamp == launcher_stamp,
             "Launcher and runner builds do not match"
@@ -893,6 +897,31 @@ mod tests {
         for name in custom {
             assert_eq!(fs::read(root.join(name)).unwrap(), name.as_bytes());
         }
+    }
+
+    #[test]
+    fn unpack_requires_matching_build_stamps_on_both_buhlo_executables() {
+        let make_zip = |core: &[u8], launcher: &[u8]| {
+            let mut writer = zip::ZipWriter::new(tempfile::tempfile().unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            writer.start_file("buhlo.exe", opts).unwrap();
+            writer.write_all(core).unwrap();
+            writer.start_file("buhlo-launcher.exe", opts).unwrap();
+            writer.write_all(launcher).unwrap();
+            writer.finish().unwrap()
+        };
+        let stamp_a = b"MZ...BUHLO-BUILD-ID:123456789abc-20261218000000;";
+        let stamp_b = b"MZ...BUHLO-BUILD-ID:fedcba987654-20261218000001;";
+        let unstamped = b"MZ...no-build-id-here";
+
+        assert!(unpack(make_zip(unstamped, stamp_a), None).is_err());
+        assert!(unpack(make_zip(stamp_a, unstamped), None).is_err());
+        assert!(unpack(make_zip(unstamped, unstamped), None).is_err());
+        let mismatch = unpack(make_zip(stamp_a, stamp_b), None)
+            .err()
+            .expect("mismatched stamps must fail");
+        assert!(mismatch.to_string().contains("do not match"));
+        assert!(unpack(make_zip(stamp_a, stamp_a), None).is_ok());
     }
 
     #[test]

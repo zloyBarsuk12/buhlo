@@ -405,8 +405,13 @@ fn download_verified_zip(
         0,
         info.asset_size,
     );
-    let mut response = retry_interrupted_get(|| client.get(asset_url).send())
-        .with_context(|| format!("Downloading {asset_name}"))?;
+    let mut response = if asset_name == ZNVER4_ASSET_NAME {
+        retry_interrupted_get(|| client.get(asset_url).send())
+            .context("Downloading buhlo-7800x3d-rtx5080-win64.zip")?
+    } else {
+        retry_interrupted_get(|| client.get(asset_url).send())
+            .context("Downloading buhlo-win64.zip")?
+    };
     ensure!(
         response.status().is_success(),
         "Update download returned HTTP {}",
@@ -981,11 +986,13 @@ mod tests {
     use super::*;
     use zip::write::SimpleFileOptions;
 
+    const REPLACEMENT_EXE: &[u8] = b"MZ-replacement-BUHLO-BUILD-ID:123456789abc-20261218000000;";
+
     fn update_package() -> install::Package {
         let mut zip = zip::ZipWriter::new(tempfile::tempfile().unwrap());
         for name in ["buhlo.exe", "buhlo-launcher.exe"] {
             zip.start_file(name, SimpleFileOptions::default()).unwrap();
-            zip.write_all(b"replacement").unwrap();
+            zip.write_all(REPLACEMENT_EXE).unwrap();
         }
         install::unpack(zip.finish().unwrap(), None).unwrap()
     }
@@ -1079,11 +1086,11 @@ mod tests {
             target.apply(&root, update_package(), |exe| {
                 assert_eq!(exe, current);
                 assert_eq!(fs::read(append_suffix(exe, ".old")).unwrap(), b"launcher");
-                assert_eq!(fs::read(exe).unwrap(), b"replacement");
+                assert_eq!(fs::read(exe).unwrap(), REPLACEMENT_EXE);
                 Ok(())
             }).unwrap();
-            assert_eq!(fs::read(base.join("buhlo.exe")).unwrap(), b"replacement");
-            assert_eq!(fs::read(base.join("buhlo-launcher.exe")).unwrap(), b"replacement");
+            assert_eq!(fs::read(base.join("buhlo.exe")).unwrap(), REPLACEMENT_EXE);
+            assert_eq!(fs::read(base.join("buhlo-launcher.exe")).unwrap(), REPLACEMENT_EXE);
             assert!(!base.join("launcher-config.json").exists());
         }
     }
@@ -1120,8 +1127,8 @@ mod tests {
             let root = target.root().unwrap();
             let restart = |exe: &Path| {
                 assert_eq!(exe, current);
-                assert_eq!(fs::read(exe).unwrap(), b"replacement");
-                assert_eq!(fs::read(&core).unwrap(), b"replacement");
+                assert_eq!(fs::read(exe).unwrap(), REPLACEMENT_EXE);
+                assert_eq!(fs::read(&core).unwrap(), REPLACEMENT_EXE);
                 unchanged();
                 bail!("synthetic launch failure")
             };
@@ -1343,7 +1350,11 @@ mod tests {
                 .chain(include.then_some(sidecar))
             {
                 zip.start_file(name, SimpleFileOptions::default()).unwrap();
-                zip.write_all(name.as_bytes()).unwrap();
+                if name.ends_with(".exe") {
+                    zip.write_all(b"MZ...BUHLO-BUILD-ID:123456789abc-20261218000000;").unwrap();
+                } else {
+                    zip.write_all(name.as_bytes()).unwrap();
+                }
             }
             let file = zip.finish().unwrap();
             let inventory = shader_inventory(file.try_clone().unwrap()).unwrap();
@@ -1392,7 +1403,11 @@ mod tests {
             let mut zip = zip::ZipWriter::new(tempfile::tempfile().unwrap());
             for name in ["buhlo-launcher.exe", "buhlo.exe", &format!("shader-replace/{new}")] {
                 zip.start_file(name, SimpleFileOptions::default()).unwrap();
-                zip.write_all(b"new").unwrap();
+                if name.ends_with(".exe") {
+                    zip.write_all(b"MZ...BUHLO-BUILD-ID:123456789abc-20261218000000;").unwrap();
+                } else {
+                    zip.write_all(b"new").unwrap();
+                }
             }
             let file = zip.finish().unwrap();
             let inventory = shader_inventory(file.try_clone().unwrap()).unwrap();
@@ -1432,7 +1447,11 @@ mod tests {
             let mut zip = zip::ZipWriter::new(tempfile::tempfile().unwrap());
             let mut add = |name: &str| {
                 zip.start_file(name, SimpleFileOptions::default()).unwrap();
-                zip.write_all(name.as_bytes()).unwrap();
+                if name.ends_with(".exe") {
+                    zip.write_all(b"MZ...BUHLO-BUILD-ID:123456789abc-20261218000000;").unwrap();
+                } else {
+                    zip.write_all(name.as_bytes()).unwrap();
+                }
             };
             add("buhlo.exe");
             add("buhlo-launcher.exe");
@@ -1480,15 +1499,17 @@ mod tests {
         let save_file = data_dir.join("settings.ini");
         fs::write(&save_file, b"heat_haze=off\n").unwrap();
 
+        let stamped_core = b"MZ-NEW-BUHLO-CORE-BUHLO-BUILD-ID:123456789abc-20261218000000;";
+        let stamped_launcher = b"MZ-NEW-LAUNCHER-BUHLO-BUILD-ID:123456789abc-20261218000000;";
         let zip_path = dir.path().join("release.zip");
         {
             let f = File::create(&zip_path).unwrap();
             let mut zw = zip::ZipWriter::new(f);
             let opts = SimpleFileOptions::default();
             zw.start_file("buhlo.exe", opts).unwrap();
-            zw.write_all(b"NEW-BUHLO-CORE").unwrap();
+            zw.write_all(stamped_core).unwrap();
             zw.start_file("buhlo-launcher.exe", opts).unwrap();
-            zw.write_all(b"NEW-LAUNCHER").unwrap();
+            zw.write_all(stamped_launcher).unwrap();
             zw.start_file("shader-replace/0123456789abcdef.pixel.dxil", opts)
                 .unwrap();
             zw.write_all(b"SHADER").unwrap();
@@ -1503,8 +1524,8 @@ mod tests {
         let (launcher, installed_buhlo) =
             apply_archive(File::open(&zip_path).unwrap(), dir.path()).unwrap();
         assert!(installed_buhlo);
-        assert_eq!(launcher.as_deref(), Some(b"NEW-LAUNCHER".as_slice()));
-        assert_eq!(fs::read(dir.path().join("buhlo.exe")).unwrap(), b"NEW-BUHLO-CORE");
+        assert_eq!(launcher.as_deref(), Some(stamped_launcher.as_slice()));
+        assert_eq!(fs::read(dir.path().join("buhlo.exe")).unwrap(), stamped_core);
         assert_eq!(
             fs::read(dir.path().join("shader-replace/0123456789abcdef.pixel.dxil")).unwrap(),
             b"SHADER"
